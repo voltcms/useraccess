@@ -2,7 +2,7 @@
     "name": "voltcms/useraccess",
     "description": "UserAccess",
     "keywords": ["php"],
-    "license": "ISC",
+    "license": "MIT",
     "authors": [
         {
             "name": "Jannis Rondorf",

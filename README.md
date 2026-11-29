@@ -91,6 +91,9 @@ This package is distributed via its Git repository. Add it to your project's `co
 composer update voltcms/useraccess
 ```
 
+The Composer package contains only `src/` (plus `composer.json`, this README and the license);
+the demo and tests are in the repository.
+
 Passkeys are optional. Their library brings about 30 packages (~4.5 MB), so it is a Composer
 `suggest` rather than a requirement; add it only if you use [`PasskeyAuth`](#passkeys):
 
@@ -532,4 +535,4 @@ Tracked in [`TODO.md`](TODO.md); contributions welcome:
 
 ## License
 
-ISC — see [`LICENSE.md`](LICENSE.md).
+MIT — see [`LICENSE.md`](LICENSE.md).

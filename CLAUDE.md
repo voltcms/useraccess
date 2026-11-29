@@ -127,3 +127,6 @@ Prettier**, so nothing checks `demo/ui/js/` — which is why both JS files lack 
 - **Deployment:** keep the data directory outside the web root. Providers call `Utils::protectDirectory()` (deny-all `.htaccess` +
   empty `index.html`) as best-effort defense in depth; nginx ignores it, so add `location ~ /data/ { deny all; return 404; }`. Data
   dirs are gitignored — never commit generated data or `vendor/`.
+- **Dist archives ship runtime code only.** `.gitattributes` export-ignores everything but `src/`, `composer.json`, `README.md`
+  and `LICENSE.md`, so `demo/` (and its seed password) never lands in a consumer's `vendor/`. A new root file or directory that
+  is not runtime code needs an `export-ignore` line there; check with `git archive HEAD | tar -t`.
