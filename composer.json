@@ -2,6 +2,7 @@
     "name": "voltcms/useraccess",
     "description": "UserAccess",
     "keywords": ["php"],
+    "version": "2.2.0",
     "license": "MIT",
     "authors": [
         {

@@ -29,8 +29,10 @@ jobs:
           coverage: none
           tools: composer:v2
 
+      # composer.json carries an explicit "version" (bump it with every tag);
+      # --no-check-version silences only the warning about that field.
       - name: Validate composer.json
-        run: composer validate --strict --no-check-publish
+        run: composer validate --strict --no-check-publish --no-check-version
 
       - name: Cache Composer packages
         uses: actions/cache@v4

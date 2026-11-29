@@ -130,3 +130,5 @@ Prettier**, so nothing checks `demo/ui/js/` — which is why both JS files lack 
 - **Dist archives ship runtime code only.** `.gitattributes` export-ignores everything but `src/`, `composer.json`, `README.md`
   and `LICENSE.md`, so `demo/` (and its seed password) never lands in a consumer's `vendor/`. A new root file or directory that
   is not runtime code needs an `export-ignore` line there; check with `git archive HEAD | tar -t`.
+- **`composer.json` has an explicit `version`.** Bump it (and refresh the lock's content-hash with
+  `composer update --lock`) in the commit that precedes each tag; a mismatch with the tag makes Composer ignore that tag.
