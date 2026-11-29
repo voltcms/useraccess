@@ -66,8 +66,8 @@ a complete, fully‑authenticated integration.
 
 ## Requirements
 
-- **PHP ≥ 8.2** (developed against 8.4).
-- For passkeys only: `web-auth/webauthn-lib` ^5.3 and the `openssl` extension.
+- **PHP ≥ 8.4**.
+- For passkeys only: `web-auth/webauthn-lib` ^5.3.13 and the `openssl` extension.
 - **Composer 2**.
 - A web server that routes unknown paths to a front controller and passes the `Authorization`
   header through (Apache rewrite provided in `demo/api/.htaccess`; nginx `try_files` works too).
@@ -98,7 +98,7 @@ Passkeys are optional. Their library brings about 30 packages (~4.5 MB), so it i
 `suggest` rather than a requirement; add it only if you use [`PasskeyAuth`](#passkeys):
 
 ```bash
-composer require web-auth/webauthn-lib:^5.3
+composer require web-auth/webauthn-lib:^5.3.13
 ```
 
 Or, working inside this repository directly (dev dependencies include webauthn-lib):
@@ -311,7 +311,7 @@ a password. The WebAuthn ceremonies are delegated to
 [web-auth/webauthn-lib](https://github.com/web-auth/webauthn-lib), the framework‑independent
 library of [webauthn-framework](https://github.com/web-auth/webauthn-framework); UserAccess adds
 storage, session integration and the policy below. That library is optional — install it with
-`composer require web-auth/webauthn-lib:^5.3`. Without it everything else works;
+`composer require web-auth/webauthn-lib:^5.3.13`. Without it everything else works;
 `PasskeyAuth::isAvailable()` returns `false` and constructing `PasskeyAuth` throws an exception
 saying what to install, so gate your passkey routes on the former.
 
@@ -463,8 +463,8 @@ composer phpstan      # static analysis (level 2, src/)
 composer phpcs        # coding-standard check
 ```
 
-CI (`.github/workflows/ci.yml`) runs the suite + PHPStan + PHP_CodeSniffer on PHP 8.4 and a
-`php -l` lint matrix on 8.2/8.3/8.4 for every push and PR. Always run `composer test` before
+CI (`.github/workflows/ci.yml`) runs the suite + PHPStan + PHP_CodeSniffer and a
+`php -l` lint of `src/` and `demo/` on PHP 8.4 for every push and PR. Always run `composer test` before
 committing.
 
 ## Deploying to production
