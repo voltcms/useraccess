@@ -7,13 +7,12 @@ package, PSR-4 `VoltCMS\UserAccess\` → `src/`; embedded in a host app, not run
 `BearerAuth`, `PasskeyAuth`), `LoginThrottle`, `Lock`, `AuditLog`, `Sanitizer`, `Utils` and the dead `RestApp`; `demo/api` wires them
 together, `demo/ui` is a Bootstrap 5 admin UI. Passkeys rely on `web-auth/webauthn-lib` (the standalone library of
 webauthn-framework, ~30 packages with Symfony's serializer stack), which is therefore **optional**: `suggest` + `require-dev`,
-with a `conflict` pinning an installed copy to ^5.3. Open work: **TODO.md**.
+with a `conflict` pinning an installed copy to ^5.3.13 (earlier releases carry security advisories). Open work: **TODO.md**.
 
 ## Build & test
 
-PHP ^8.2 (CI tests on 8.4; PHPUnit 13 and the locked Symfony 8 components need >=8.4.1, so `composer.lock` only installs on
-8.4 — consumers on 8.2/8.3 resolve Symfony 6.4/7.x themselves), Composer 2. Run all three before finishing; CI adds `php -l` on
-8.2/8.3/8.4.
+PHP >=8.4 (PHPUnit 13 and the locked Symfony 8 components need >=8.4.1), Composer 2. Run all three before finishing; CI
+adds `php -l` over `src/` and `demo/`.
 
 ```bash
 composer install && composer test   # phpunit
@@ -66,7 +65,7 @@ composer phpcs                      # coding standard (composer phpcbf autofixes
 
 ## Coding standards
 
-Plain, framework-light PHP targeting the 8.2 floor. No `declare(strict_types=1)` anywhere — that change must be tree-wide or not at
+Plain, framework-light PHP targeting the 8.4 floor. No `declare(strict_types=1)` anywhere — that change must be tree-wide or not at
 all. Entities keep explicit getters/setters; constructor property promotion and `readonly` are not used for them.
 
 **Syntax, naming, types.** Declare visibility on every constant. No leading `\` in `use` statements — `src/` is clean apart from the
@@ -127,3 +126,8 @@ Prettier**, so nothing checks `demo/ui/js/` — which is why both JS files lack 
 - **Deployment:** keep the data directory outside the web root. Providers call `Utils::protectDirectory()` (deny-all `.htaccess` +
   empty `index.html`) as best-effort defense in depth; nginx ignores it, so add `location ~ /data/ { deny all; return 404; }`. Data
   dirs are gitignored — never commit generated data or `vendor/`.
+- **Dist archives ship runtime code only.** `.gitattributes` export-ignores everything but `src/`, `composer.json`, `README.md`
+  and `LICENSE.md`, so `demo/` (and its seed password) never lands in a consumer's `vendor/`. A new root file or directory that
+  is not runtime code needs an `export-ignore` line there; check with `git archive HEAD | tar -t`.
+- **`composer.json` has an explicit `version`.** Bump it (and refresh the lock's content-hash with
+  `composer update --lock`) in the commit that precedes each tag; a mismatch with the tag makes Composer ignore that tag.

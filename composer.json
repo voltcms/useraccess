@@ -2,7 +2,8 @@
     "name": "voltcms/useraccess",
     "description": "UserAccess",
     "keywords": ["php"],
-    "license": "ISC",
+    "version": "2.2.0",
+    "license": "MIT",
     "authors": [
         {
             "name": "Jannis Rondorf",
@@ -11,7 +12,7 @@
     ],
     "type": "project",
     "require": {
-        "php": ">=8.2",
+        "php": ">=8.4",
         "voltcms/filedb": "^2",
         "bramus/router": "^1"
     },
@@ -19,13 +20,13 @@
         "phpunit/phpunit": "^13",
         "phpstan/phpstan": "*",
         "squizlabs/php_codesniffer": "*",
-        "web-auth/webauthn-lib": "^5.3"
+        "web-auth/webauthn-lib": "^5.3.13"
     },
     "suggest": {
-        "web-auth/webauthn-lib": "^5.3, for passkey (WebAuthn) sign-in through PasskeyAuth"
+        "web-auth/webauthn-lib": "^5.3.13, for passkey (WebAuthn) sign-in through PasskeyAuth"
     },
     "conflict": {
-        "web-auth/webauthn-lib": "<5.3 || >=6.0"
+        "web-auth/webauthn-lib": "<5.3.13 || >=6.0"
     },
     "autoload": {
         "psr-4": {
