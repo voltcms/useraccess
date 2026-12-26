@@ -1,9 +1,10 @@
 <?php
 
 use \PHPUnit\Framework\TestCase;
-use \VoltCMS\UserAccess\HeaderAuth;
-use \VoltCMS\UserAccess\UserProviderInterface;
-use \VoltCMS\UserAccess\User;
+use \InStacks\UserAccess\HeaderAuth;
+use InStacks\UserAccess\LoginThrottle;
+use \InStacks\UserAccess\UserProviderInterface;
+use \InStacks\UserAccess\User;
 
 class HeaderAuthTest extends TestCase
 {
@@ -23,13 +24,14 @@ class HeaderAuthTest extends TestCase
         $this->setBasicHeader('alice:secret');
 
         $user = $this->createMock(User::class);
+        $user->method('isActive')->willReturn(true);
         $user->expects($this->once())->method('verifyPassword')->with('secret')->willReturn(true);
 
         $provider = $this->createStub(UserProviderInterface::class);
         $provider->method('exists')->willReturn(true);
         $provider->method('read')->willReturn($user);
 
-        $this->assertSame($user, HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertSame($user, HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
     public function testPasswordContainingColonIsPreserved()
@@ -37,6 +39,7 @@ class HeaderAuthTest extends TestCase
         $this->setBasicHeader('alice:sec:ret');
 
         $user = $this->createMock(User::class);
+        $user->method('isActive')->willReturn(true);
         // The password after the first colon must be kept intact.
         $user->expects($this->once())->method('verifyPassword')->with('sec:ret')->willReturn(true);
 
@@ -44,7 +47,22 @@ class HeaderAuthTest extends TestCase
         $provider->method('exists')->willReturn(true);
         $provider->method('read')->willReturn($user);
 
-        $this->assertSame($user, HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertSame($user, HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
+    }
+
+    public function testInactiveUserReturnsNull(): void
+    {
+        $this->setBasicHeader('alice:secret');
+
+        $user = $this->createStub(User::class);
+        $user->method('isActive')->willReturn(false);
+        $user->method('verifyPassword')->willReturn(true);
+
+        $provider = $this->createStub(UserProviderInterface::class);
+        $provider->method('exists')->willReturn(true);
+        $provider->method('read')->willReturn($user);
+
+        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
     public function testWrongPasswordReturnsNull()
@@ -58,7 +76,7 @@ class HeaderAuthTest extends TestCase
         $provider->method('exists')->willReturn(true);
         $provider->method('read')->willReturn($user);
 
-        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
     public function testMalformedHeaderWithoutColonReturnsNullAndDoesNotQueryProvider()
@@ -69,7 +87,7 @@ class HeaderAuthTest extends TestCase
         $provider->expects($this->never())->method('exists');
         $provider->expects($this->never())->method('read');
 
-        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
     public function testNonBasicSchemeReturnsNull()
@@ -80,7 +98,7 @@ class HeaderAuthTest extends TestCase
         $provider->expects($this->never())->method('exists');
         $provider->expects($this->never())->method('read');
 
-        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
     public function testUnknownUserReturnsNull()
@@ -91,7 +109,7 @@ class HeaderAuthTest extends TestCase
         $provider->method('exists')->willReturn(false);
         $provider->expects($this->never())->method('read');
 
-        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider));
+        $this->assertNull(HeaderAuth::checkBasicAuthentication($provider, new LoginThrottle('tests/data/throttle')));
     }
 
 }

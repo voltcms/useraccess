@@ -17,4 +17,5 @@
 /composer.lock       export-ignore
 /CLAUDE.md           export-ignore
 /TODO.md             export-ignore
+/UPGRADE.md          export-ignore
 /scim[[:space:]]test.paw export-ignore

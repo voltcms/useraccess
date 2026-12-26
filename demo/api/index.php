@@ -2,15 +2,15 @@
 
 require '../../vendor/autoload.php';
 
-use VoltCMS\UserAccess\Group;
-use \VoltCMS\UserAccess\User;
-use \VoltCMS\UserAccess\UserProvider;
-use \VoltCMS\UserAccess\GroupProvider;
-use \VoltCMS\UserAccess\SCIM;
-use \VoltCMS\UserAccess\SessionAuth;
-use VoltCMS\UserAccess\AuditLog;
-use VoltCMS\UserAccess\PasskeyAuth;
-use VoltCMS\UserAccess\PasskeyProvider;
+use InStacks\UserAccess\Group;
+use \InStacks\UserAccess\User;
+use \InStacks\UserAccess\UserProvider;
+use \InStacks\UserAccess\GroupProvider;
+use \InStacks\UserAccess\SCIM;
+use \InStacks\UserAccess\SessionAuth;
+use InStacks\UserAccess\AuditLog;
+use InStacks\UserAccess\PasskeyAuth;
+use InStacks\UserAccess\PasskeyProvider;
 
 $userProvider = UserProvider::getInstance(array('directory' => '../data/users'));
 $groupProvider = GroupProvider::getInstance(array('directory' => '../data/groups'));
@@ -24,7 +24,7 @@ if (!$userProvider->exists('userName', 'Administrator')){
     $user->setDisplayName('Admin Last');
     $user->setFamilyName('Last');
     $user->setGivenName('Admin');
-    $user->setEmail('Administrator@voltcms.com');
+    $user->setEmail('administrator@example.com');
     // DEMO ONLY: a hardcoded seed password so the demo has an admin to log in
     // as. Never ship hardcoded credentials in a real deployment.
     $user->setPassword('daze4726DKAU!!!!');
@@ -35,6 +35,12 @@ if (!$userProvider->exists('userName', 'Administrator')){
 }
 
 $sessionAuth = SessionAuth::getInstance($userProvider, $groupProvider);
+// Records sign-ins, passkeys and admin actions (create/update/delete of users
+// and groups) in an append-only JSON-Lines audit log. Kept alongside the demo
+// data (outside the api/ web root); a deny-all .htaccess is dropped in
+// automatically.
+$auditLog = new AuditLog('../data/audit');
+$sessionAuth->setAuditLog($auditLog);
 
 // Passkeys are scoped to a domain (the relying party id) and checked against
 // the exact origins the UI is served from. The defaults fit the local demo on
@@ -156,8 +162,13 @@ function readJsonBody(): array
     return is_array($body) ? $body : [];
 }
 
-// GET /auth/session — report login state and hand out the CSRF token the login
-// form must echo back.
+function stringField(array $body, string $name): string
+{
+    return is_string($body[$name] ?? null) ? $body[$name] : '';
+}
+
+// GET /auth/session — report login state and hand out the CSRF token the UI has
+// to send with every change.
 if ($path === '/auth/session' && $method === 'GET') {
     $loggedIn = $sessionAuth->isLoggedIn();
     $user = $loggedIn ? $sessionAuth->getLoggedInUser() : null;
@@ -172,16 +183,20 @@ if ($path === '/auth/session' && $method === 'GET') {
     ));
 }
 
-// POST /auth/login — { userName, password, csrfToken }
+// The browser sends the session cookie with every request, whoever caused it, so
+// everything below that changes something also needs the session's CSRF token.
+// The SCIM router checks the same header for the requests it handles.
+$csrfToken = $_SERVER[SessionAuth::HTTP_X_CSRF_TOKEN] ?? null;
+if (!in_array($method, ['GET', 'HEAD'], true) && preg_match('#^/(auth|admin)/#', $path) && !$sessionAuth->isValidCsrfToken($csrfToken)) {
+    sendJson(['detail' => 'The session has expired. Reload the page and try again.'], 403);
+}
+
+// POST /auth/login — { userName, password }
 if ($path === '/auth/login' && $method === 'POST') {
-    $body = json_decode(file_get_contents('php://input'), true);
-    $body = is_array($body) ? $body : array();
-    $userName = $body['userName'] ?? '';
-    $password = $body['password'] ?? '';
-    $csrfToken = $body['csrfToken'] ?? null;
-    $ok = $sessionAuth->login($userName, $password, $csrfToken);
-    if (!$ok) {
-        sendJson(array('loggedIn' => false, 'detail' => 'Invalid credentials.'), 401);
+    $body = readJsonBody();
+    if (!$sessionAuth->login(stringField($body, 'userName'), stringField($body, 'password'), $csrfToken)) {
+        $locked = http_response_code() === 429;
+        sendJson(['loggedIn' => false, 'detail' => $locked ? 'Too many attempts. Try again later.' : 'Invalid credentials.'], $locked ? 429 : 401);
     }
     sendLoginResult($sessionAuth);
 }
@@ -192,12 +207,12 @@ if ($path === '/auth/logout' && $method === 'POST') {
     sendJson(array('loggedIn' => false));
 }
 
-// POST /auth/confirm-password — { password, csrfToken }. Re-proves who holds
+// POST /auth/confirm-password — { password }. Re-proves who holds
 // the session; adding a passkey requires that to be recent.
 if ($path === '/auth/confirm-password' && $method === 'POST') {
     requireSessionUser($sessionAuth);
     $body = readJsonBody();
-    if (!$sessionAuth->confirmPassword((string) ($body['password'] ?? ''), $body['csrfToken'] ?? null)) {
+    if (!$sessionAuth->confirmPassword(stringField($body, 'password'), $csrfToken)) {
         $status = http_response_code() === 429 ? 429 : 401;
         sendJson(['confirmed' => false, 'detail' => $status === 429 ? 'Too many attempts. Try again later.' : 'That password is not correct.'], $status);
     }
@@ -216,12 +231,12 @@ if ($path === '/auth/passkey/login/options' && $method === 'POST') {
     sendJson(passkeyAuth()->getLoginOptions());
 }
 
-// POST /auth/passkey/login — { credential, csrfToken }, where credential is
-// the PublicKeyCredential navigator.credentials.get() returned, as JSON.
+// POST /auth/passkey/login — { credential }, where credential is the
+// PublicKeyCredential navigator.credentials.get() returned, as JSON.
 if ($path === '/auth/passkey/login' && $method === 'POST') {
     $body = readJsonBody();
     $credential = json_encode($body['credential'] ?? null);
-    if (!$sessionAuth->loginWithPasskey(passkeyAuth(), $credential, $body['csrfToken'] ?? null)) {
+    if (!$sessionAuth->loginWithPasskey(passkeyAuth(), $credential, $csrfToken)) {
         sendJson(['loggedIn' => false, 'detail' => 'The passkey could not be verified.'], 401);
     }
     sendLoginResult($sessionAuth);
@@ -246,7 +261,7 @@ if ($path === '/auth/passkey/register' && $method === 'POST') {
     $user = requireSessionUser($sessionAuth);
     $body = readJsonBody();
     try {
-        $passkey = passkeyAuth()->register($user, json_encode($body['credential'] ?? null), (string) ($body['name'] ?? ''));
+        $passkey = passkeyAuth()->register($user, json_encode($body['credential'] ?? null), stringField($body, 'name'));
     } catch (Exception $e) {
         sendPasskeyError($e);
     }
@@ -305,10 +320,7 @@ if (preg_match('#^/admin/users/([a-f0-9-]{36})/passkeys/([a-f0-9-]{36})$#', $pat
 // default). The demo UI authenticates via the /auth/login endpoint above and
 // then relies on the session cookie for these calls.
 $app = new SCIM($userProvider, $groupProvider);
-// Record admin actions (create/update/delete of users and groups) to an
-// append-only JSON-Lines audit log. Kept alongside the demo data (outside the
-// api/ web root); a deny-all .htaccess is dropped in automatically.
-$app->setAuditLogDirectory('../data/audit');
+$app->setAuditLog($auditLog);
 // Optional: enable OAuth Bearer-token auth (how IdPs like Okta / Entra ID
 // provision over SCIM) by exporting USERACCESS_SCIM_BEARER_TOKEN before starting
 // the server. When set, `Authorization: Bearer <token>` is accepted alongside

@@ -26,10 +26,42 @@ document.addEventListener("DOMContentLoaded", function () {
         updateUserPasskeyList = document.getElementById("updateUserPasskeyList");
         updateUserPasskeys = document.getElementById("updateUserPasskeys");
 
+        // simple-datatables parses cells as HTML by default. What the tables show
+        // is user input, so their cells are text; the buttons come from render().
+        static TABLE_OPTIONS = { type: "string" };
+
         initialized = false;
         csrfToken = "";
         // Set from /auth/session: false when the server lacks webauthn-lib.
         passkeysEnabled = false;
+
+        // The headers of every request that changes something. The server
+        // refuses one that does not carry the session's CSRF token.
+        changeHeaders() {
+            return {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-CSRF-Token": this.csrfToken
+            };
+        }
+
+        // Picks up the state of the session and shows the app or the login form.
+        // Signing in and out replaces the CSRF token, so both come through here.
+        async checkSession() {
+            try {
+                const response = await fetch("../api/auth/session", { headers: { "Accept": "application/json" } });
+                const session = await response.json();
+                this.csrfToken = session.csrfToken || "";
+                this.passkeysEnabled = session.passkeys === true;
+                if (session.loggedIn) {
+                    this.showApp(session);
+                    return;
+                }
+            } catch (error) {
+                console.error("Error checking session:", error);
+            }
+            this.showLogin();
+        }
 
         // Show the login view and hide the app. Binds the login form once.
         showLogin = function () {
@@ -52,7 +84,6 @@ document.addEventListener("DOMContentLoaded", function () {
         showApp = function (session) {
             document.getElementById("loginView").classList.add("d-none");
             document.getElementById("appView").classList.remove("d-none");
-            this.csrfToken = (session && session.csrfToken) ? session.csrfToken : this.csrfToken;
             const label = document.getElementById("currentUser");
             if (label && session) {
                 label.textContent = session.displayName
@@ -80,23 +111,18 @@ document.addEventListener("DOMContentLoaded", function () {
             const formData = new FormData(form);
             const body = JSON.stringify({
                 userName: formData.get("userName"),
-                password: formData.get("password"),
-                csrfToken: this.csrfToken
+                password: formData.get("password")
             });
             try {
                 const response = await fetch("../api/auth/login", {
                     method: "POST",
-                    headers: { "Accept": "application/json", "Content-Type": "application/json" },
+                    headers: this.changeHeaders(),
                     body: body
                 });
                 const data = await response.json();
                 if (response.ok && data.loggedIn) {
                     form.reset();
-                    // The session id was regenerated on login; refresh the CSRF
-                    // token and user info from the new session.
-                    const session = await fetch("../api/auth/session", { headers: { "Accept": "application/json" } })
-                        .then(r => r.json());
-                    this.showApp(session);
+                    await this.checkSession();
                 } else {
                     errorBox.textContent = (data && data.detail) ? data.detail : "Sign in failed.";
                     errorBox.classList.remove("d-none");
@@ -110,11 +136,11 @@ document.addEventListener("DOMContentLoaded", function () {
 
         logout = async function () {
             try {
-                await fetch("../api/auth/logout", { method: "POST", headers: { "Accept": "application/json" } });
+                await fetch("../api/auth/logout", { method: "POST", headers: this.changeHeaders() });
             } catch (error) {
                 console.error("Error during sign out:", error);
             }
-            this.showLogin();
+            await this.checkSession();
         }
 
         // Offers passkey sign-in when both the browser and the server support
@@ -140,7 +166,7 @@ document.addEventListener("DOMContentLoaded", function () {
             try {
                 const optionsResponse = await fetch("../api/auth/passkey/login/options", {
                     method: "POST",
-                    headers: { "Accept": "application/json" }
+                    headers: this.changeHeaders()
                 });
                 if (!optionsResponse.ok) {
                     throw new Error("The server did not start a passkey sign in.");
@@ -150,18 +176,14 @@ document.addEventListener("DOMContentLoaded", function () {
                 });
                 const response = await fetch("../api/auth/passkey/login", {
                     method: "POST",
-                    headers: { "Accept": "application/json", "Content-Type": "application/json" },
+                    headers: this.changeHeaders(),
                     body: JSON.stringify({
-                        credential: UserAccess.credentialToJSON(credential),
-                        csrfToken: this.csrfToken
+                        credential: UserAccess.credentialToJSON(credential)
                     })
                 });
                 const data = await response.json();
                 if (response.ok && data.loggedIn) {
-                    // The session id was regenerated on sign in; pick up the new
-                    // session's CSRF token and user info.
-                    const sessionResponse = await fetch("../api/auth/session", { headers: { "Accept": "application/json" } });
-                    this.showApp(await sessionResponse.json());
+                    await this.checkSession();
                 } else {
                     this.showLoginError(data.detail || "Passkey sign in failed.");
                 }
@@ -250,8 +272,8 @@ document.addEventListener("DOMContentLoaded", function () {
                 if (this.passkeyReauthPassword.value !== "") {
                     const confirmResponse = await fetch("../api/auth/confirm-password", {
                         method: "POST",
-                        headers: { "Accept": "application/json", "Content-Type": "application/json" },
-                        body: JSON.stringify({ password: this.passkeyReauthPassword.value, csrfToken: this.csrfToken })
+                        headers: this.changeHeaders(),
+                        body: JSON.stringify({ password: this.passkeyReauthPassword.value })
                     });
                     this.passkeyReauthPassword.value = "";
                     if (!confirmResponse.ok) {
@@ -263,7 +285,7 @@ document.addEventListener("DOMContentLoaded", function () {
                 }
                 const optionsResponse = await fetch("../api/auth/passkey/register/options", {
                     method: "POST",
-                    headers: { "Accept": "application/json" }
+                    headers: this.changeHeaders()
                 });
                 const options = await optionsResponse.json();
                 if (!optionsResponse.ok) {
@@ -277,7 +299,7 @@ document.addEventListener("DOMContentLoaded", function () {
                 const credential = await navigator.credentials.create({ publicKey: UserAccess.toCreationOptions(options) });
                 const response = await fetch("../api/auth/passkey/register", {
                     method: "POST",
-                    headers: { "Accept": "application/json", "Content-Type": "application/json" },
+                    headers: this.changeHeaders(),
                     body: JSON.stringify({
                         credential: UserAccess.credentialToJSON(credential),
                         name: new FormData(this.addPasskeyForm).get("name")
@@ -351,7 +373,7 @@ document.addEventListener("DOMContentLoaded", function () {
             }
             this.clearError(modalElement);
             try {
-                const response = await fetch(url, { method: "DELETE", headers: { "Accept": "application/json" } });
+                const response = await fetch(url, { method: "DELETE", headers: this.changeHeaders() });
                 if (response.status !== 204) {
                     const data = await response.json();
                     this.showError(modalElement, data.detail || "Could not remove the passkey.");
@@ -362,6 +384,11 @@ document.addEventListener("DOMContentLoaded", function () {
                 console.error("Error removing passkey:", error);
                 this.showError(modalElement, "Could not remove the passkey.");
             }
+        }
+
+        // The server leaves out 'emails' for a user without an address.
+        static emailOf(user) {
+            return user.emails?.[0]?.value ?? "";
         }
 
         static formatDate(value) {
@@ -485,17 +512,15 @@ document.addEventListener("DOMContentLoaded", function () {
                 .then(response => response.json())
                 .then(data => {
                     if (data) {
-                        // document.querySelector('#your-id[name="your-name"]')
                         document.getElementById("updateUserForm").querySelector("[name=\"id\"]").value = data.id;
                         document.getElementById("updateUserForm").querySelector("[name=\"userName\"]").value = data.userName;
                         document.getElementById("updateUserModal").querySelector("[name=\"name\"]").textContent = data.displayName + " (" + data.userName + ")";
                         document.getElementById("updateUserForm").querySelector("[name=\"givenName\"]").value = data.name.givenName;
                         document.getElementById("updateUserForm").querySelector("[name=\"familyName\"]").value = data.name.familyName;
-                        document.getElementById("updateUserForm").querySelector("[name=\"email\"]").value = data.emails[0].value;
+                        document.getElementById("updateUserForm").querySelector("[name=\"email\"]").value = UserAccess.emailOf(data);
                         document.getElementById("updateUserForm").querySelector("[name=\"active\"]").checked = data.active;
                         // Note: do not set the checkbox `value` — a checkbox submits "on" when
                         // checked; overriding value breaks the `== "on"` test in updateUser.
-                        // document.getElementById("updateUserForm").querySelector("[name=\"password\"]").value = data.password;
                     }
                 })
                 .catch(error => {
@@ -507,7 +532,7 @@ document.addEventListener("DOMContentLoaded", function () {
             fetch("../api/scim/users")
                 .then(response => {
                     if (response.status === 401) {
-                        this.showLogin();
+                        this.checkSession();
                         return null;
                     }
                     return response.json();
@@ -520,38 +545,24 @@ document.addEventListener("DOMContentLoaded", function () {
                         this.userTable.destroy();
                     }
                     this.userTable = new simpleDatatables.DataTable("#users", {
+                        ...UserAccess.TABLE_OPTIONS,
                         data: {
                             headings: [
                                 "ID",
                                 "User Name",
                                 "Display Name",
-                                // "Family Name",
-                                // "Given Name",
                                 "Email",
                                 "Active",
                                 "Action"
-                                // "meta", 
-                                // "schemas", 
-                                // "urn", 
-                                // "userType"
                             ],
                             data: data.Resources.map((element) => {
                                 return [
                                     element.id,
                                     element.userName,
                                     element.displayName,
-                                    // element.name.familyName,
-                                    // element.name.givenName,
-                                    element.emails[0].value,
+                                    UserAccess.emailOf(element),
                                     element.active,
                                     ""
-                                    // element.meta.location,
-                                    // element.schemas,
-                                    // element.urn,
-                                    // element.userType,
-                                    // element.locale,
-                                    // element.phoneNumbers,
-                                    // element.groups
                                 ];
                             })
                         },
@@ -577,22 +588,18 @@ document.addEventListener("DOMContentLoaded", function () {
                             }
                         ]
                     });
-                    this.userTable.on("datatable.init", () => {
-                        document.querySelectorAll(".btn-update-user").forEach((element) => {
-                            element.addEventListener("click", (event) => {
-                                const index = event.target.parentElement.parentElement.dataset.index;
-                                this.loadUser(this.userTable.data.data[index].cells[0].data[0].data);
-                                new bootstrap.Modal(this.updateUserModal).show();
-                            });
-                        });
-                        document.querySelectorAll(".btn-delete-user").forEach((element) => {
-                            element.addEventListener("click", (event) => {
-                                const index = event.target.parentElement.parentElement.dataset.index;
-                                this.deleteUserForm.querySelector("[name=\"id\"]").value = this.userTable.data.data[index].cells[0].data[0].data;
-                                document.getElementById("deleteUserModalTitleName").textContent = this.userTable.data.data[index].cells[1].data[0].data;
-                                new bootstrap.Modal(this.deleteUserModal).show();
-                            });
-                        });
+                    // Bound to the table, as the rows are replaced on every page.
+                    this.userTable.dom.addEventListener("click", (event) => {
+                        const row = event.target.closest("tr[data-index]");
+                        if (event.target.matches(".btn-update-user")) {
+                            this.loadUser(this.userTable.data.data[row.dataset.index].cells[0].data);
+                            new bootstrap.Modal(this.updateUserModal).show();
+                        } else if (event.target.matches(".btn-delete-user")) {
+                            const cells = this.userTable.data.data[row.dataset.index].cells;
+                            this.deleteUserForm.querySelector("[name=\"id\"]").value = cells[0].data;
+                            document.getElementById("deleteUserModalTitleName").textContent = cells[1].data;
+                            new bootstrap.Modal(this.deleteUserModal).show();
+                        }
                     });
                 })
                 .catch(error => {
@@ -620,7 +627,7 @@ document.addEventListener("DOMContentLoaded", function () {
             fetch("../api/scim/groups")
                 .then(response => {
                     if (response.status === 401) {
-                        this.showLogin();
+                        this.checkSession();
                         return null;
                     }
                     return response.json();
@@ -633,6 +640,7 @@ document.addEventListener("DOMContentLoaded", function () {
                         this.groupTable.destroy();
                     }
                     this.groupTable = new simpleDatatables.DataTable("#groups", {
+                        ...UserAccess.TABLE_OPTIONS,
                         data: {
                             headings: [
                                 "ID",
@@ -665,22 +673,17 @@ document.addEventListener("DOMContentLoaded", function () {
                             }
                         ]
                     });
-                    this.groupTable.on("datatable.init", () => {
-                        document.querySelectorAll(".btn-update-group").forEach((element) => {
-                            element.addEventListener("click", (event) => {
-                                const index = event.target.parentElement.parentElement.dataset.index;
-                                this.loadGroup(this.groupTable.data.data[index].cells[0].data[0].data);
-                                new bootstrap.Modal(this.updateGroupModal).show();
-                            });
-                        });
-                        document.querySelectorAll(".btn-delete-group").forEach((element) => {
-                            element.addEventListener("click", (event) => {
-                                const index = event.target.parentElement.parentElement.dataset.index;
-                                this.deleteGroupForm.querySelector("[name=\"id\"]").value = this.groupTable.data.data[index].cells[0].data[0].data;
-                                document.getElementById("deleteGroupModalTitleName").textContent = this.groupTable.data.data[index].cells[1].data[0].data;
-                                new bootstrap.Modal(this.deleteGroupModal).show();
-                            });
-                        });
+                    this.groupTable.dom.addEventListener("click", (event) => {
+                        const row = event.target.closest("tr[data-index]");
+                        if (event.target.matches(".btn-update-group")) {
+                            this.loadGroup(this.groupTable.data.data[row.dataset.index].cells[0].data);
+                            new bootstrap.Modal(this.updateGroupModal).show();
+                        } else if (event.target.matches(".btn-delete-group")) {
+                            const cells = this.groupTable.data.data[row.dataset.index].cells;
+                            this.deleteGroupForm.querySelector("[name=\"id\"]").value = cells[0].data;
+                            document.getElementById("deleteGroupModalTitleName").textContent = cells[1].data;
+                            new bootstrap.Modal(this.deleteGroupModal).show();
+                        }
                     });
                 })
                 .catch(error => {
@@ -708,6 +711,7 @@ document.addEventListener("DOMContentLoaded", function () {
                         this.groupMemberTable.destroy();
                     }
                     this.groupMemberTable = new simpleDatatables.DataTable(selector, {
+                        ...UserAccess.TABLE_OPTIONS,
                         data: {
                             headings: [
                                 "ID",
@@ -739,10 +743,8 @@ document.addEventListener("DOMContentLoaded", function () {
                                 type: "boolean",
                                 render: function (data, cell, dataIndex, cellIndex) {
                                     if (data) {
-                                        // return "<button type=\"button\" class=\"btn btn-danger btn-remove-group-member\">Remove</button>";
                                         return "<div class=\"form-check form-switch\"><button type=\"button\" class=\"form-check-input checked btn-remove-group-member\"></button>";
                                     } else {
-                                        // return "<button type=\"button\" class=\"btn btn-success btn-add-group-member\">Add</button>";
                                         return "<div class=\"form-check form-switch\"><button type=\"button\" class=\"form-check-input not-checked btn-add-group-member\"></button>";
                                     }
                                 }
@@ -790,10 +792,7 @@ document.addEventListener("DOMContentLoaded", function () {
             var data = JSON.stringify(data);
             fetch("../api/scim/users", {
                 method: "POST",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                },
+                headers: this.changeHeaders(),
                 body: data
             }).then(response => response.json()
             ).then(data => {
@@ -841,10 +840,7 @@ document.addEventListener("DOMContentLoaded", function () {
             var data = JSON.stringify(data);
             fetch("../api/scim/users/" + formData.get("id"), {
                 method: "PUT",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                },
+                headers: this.changeHeaders(),
                 body: data
             }).then(response => response.json()
             ).then(data => {
@@ -866,10 +862,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const formData = new FormData(this.deleteUserForm);
             fetch("../api/scim/users/" + formData.get("id"), {
                 method: "DELETE",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                }
+                headers: this.changeHeaders()
             })
                 .then(response => {
                     if (response.status == 204) {
@@ -900,17 +893,14 @@ document.addEventListener("DOMContentLoaded", function () {
             this.groupMemberTable.data.data.forEach((element) => {
                 if (element.cells[3].data) {
                     data["members"].push({
-                        "value": element.cells[0].data[0].data
+                        "value": element.cells[0].data
                     });
                 }
             });
             var data = JSON.stringify(data);
             fetch("../api/scim/groups", {
                 method: "POST",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                },
+                headers: this.changeHeaders(),
                 body: data
             }).then(response => response.json()
             ).then(data => {
@@ -941,17 +931,14 @@ document.addEventListener("DOMContentLoaded", function () {
             this.groupMemberTable.data.data.forEach((element) => {
                 if (element.cells[3].data) {
                     data["members"].push({
-                        "value": element.cells[0].data[0].data
+                        "value": element.cells[0].data
                     });
                 }
             });
             var data = JSON.stringify(data);
             fetch("../api/scim/groups/" + formData.get("id"), {
                 method: "PUT",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                },
+                headers: this.changeHeaders(),
                 body: data
             }).then(response => response.json()
             ).then(data => {
@@ -973,10 +960,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const formData = new FormData(this.deleteGroupForm);
             fetch("../api/scim/groups/" + formData.get("id"), {
                 method: "DELETE",
-                headers: {
-                    "Accept": "application/json",
-                    "Content-Type": "application/json"
-                }
+                headers: this.changeHeaders()
             })
                 .then(response => {
                     if (response.status == 204) {
@@ -999,19 +983,5 @@ document.addEventListener("DOMContentLoaded", function () {
     // Gate the whole UI behind an authenticated admin session. The SCIM API is
     // now secure by default, so check session state first and show either the
     // login form or the app.
-    fetch("../api/auth/session", { headers: { "Accept": "application/json" } })
-        .then(response => response.json())
-        .then(session => {
-            window.UserAccess.csrfToken = session.csrfToken || "";
-            window.UserAccess.passkeysEnabled = session.passkeys === true;
-            if (session.loggedIn) {
-                window.UserAccess.showApp(session);
-            } else {
-                window.UserAccess.showLogin();
-            }
-        })
-        .catch(error => {
-            console.error("Error checking session:", error);
-            window.UserAccess.showLogin();
-        });
+    window.UserAccess.checkSession();
 });

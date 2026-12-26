@@ -1,5 +1,5 @@
 <?xml version="1.0"?>
-<ruleset name="VoltCMS-UserAccess">
+<ruleset name="InStacks-UserAccess">
     <description>
         Lightweight coding-standard checks for the UserAccess library. Kept
         intentionally narrow so it enforces the conventions the codebase already

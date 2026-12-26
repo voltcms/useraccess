@@ -2,8 +2,8 @@
 
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Uid\Uuid;
-use VoltCMS\UserAccess\Passkey;
-use VoltCMS\UserAccess\Utils;
+use InStacks\UserAccess\Passkey;
+use InStacks\UserAccess\Utils;
 use Webauthn\CredentialRecord;
 use Webauthn\TrustPath\CertificateTrustPath;
 use Webauthn\TrustPath\EmptyTrustPath;

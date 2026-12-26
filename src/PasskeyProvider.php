@@ -1,14 +1,14 @@
 <?php
 
-namespace VoltCMS\UserAccess;
+namespace InStacks\UserAccess;
 
 use Exception;
-use VoltCMS\FileDB\FileDB;
 
 class PasskeyProvider implements PasskeyProviderInterface
 {
     private static ?self $instance = null;
-    private static FileDB $db;
+    /** @var DocumentStore<Passkey> */
+    private DocumentStore $store;
 
     // The default directory is a subdirectory, not the 'data' the user and
     // group providers fall back to: passkey documents mixed into the user
@@ -22,8 +22,7 @@ class PasskeyProvider implements PasskeyProviderInterface
                 $directory = $config['directory'];
             }
             self::$instance = new self();
-            self::$db = new FileDB($directory);
-            Utils::protectDirectory($directory);
+            self::$instance->store = new DocumentStore($directory, self::restore(...));
         }
         return self::$instance;
     }
@@ -49,33 +48,16 @@ class PasskeyProvider implements PasskeyProviderInterface
 
     public function exists(string $attribute, string $value): bool
     {
-        if ($attribute === 'id') {
-            $id = trim(strtolower($value));
-            return !empty(self::$db->read($id));
-        } else {
-            return !empty($this->find($attribute, $value));
-        }
+        return !empty($this->find($attribute, $value));
     }
 
     public function read(string $attribute, string $value): Passkey
     {
-        $value = trim($value);
-        if ($attribute === 'id') {
-            $id = strtolower($value);
-            $result = self::$db->read($id);
-            if (!empty($result)) {
-                return $this->documentToEntry($result[0]);
-            } else {
-                throw new Exception('EXCEPTION_ENTRY_NOT_EXIST');
-            }
-        } else {
-            $result = $this->find($attribute, $value);
-            if (count($result) === 1) {
-                return $result[0];
-            } else {
-                throw new Exception('EXCEPTION_ENTRY_NOT_EXIST');
-            }
+        $result = $this->find($attribute, $value);
+        if (count($result) !== 1) {
+            throw new Exception('EXCEPTION_ENTRY_NOT_EXIST');
         }
+        return $result[0];
     }
 
     public function create(Passkey $passkey): Passkey
@@ -84,44 +66,29 @@ class PasskeyProvider implements PasskeyProviderInterface
             if ($this->exists('credentialId', $passkey->getCredentialId())) {
                 throw new Exception('EXCEPTION_PASSKEY_ALREADY_EXIST');
             } else {
-                $id = self::$db->create($passkey->getAttributes());
-                return $this->documentToEntry(self::$db->read($id)[0]);
+                return $this->store->create($passkey->getAttributes());
             }
         });
     }
 
     public function readAll(): array
     {
-        $items = self::$db->readAll();
-        return $this->documentsToEntries($items);
+        return $this->store->readAll();
     }
 
-    // Exact matches only. FileDB compares case-insensitively and expands '*'
-    // wildcards, but credential ids are base64url, where case is significant:
-    // two different credentials can differ only in case, and sign-in must
-    // never resolve one to the other.
-    public function find(string $attributeName, string $attributeValue): array
+    // Credential ids are base64url, where case is significant: two different
+    // credentials can differ only in case, and sign-in must never resolve one
+    // to the other.
+    public function find(string $attribute, string $value): array
     {
-        $attributeName = trim($attributeName);
-        $attributeValue = trim($attributeValue);
-        $items = self::$db->read(null, [
-            $attributeName => $attributeValue,
-        ]);
-        $matches = [];
-        foreach ($items as $item) {
-            if (is_scalar($item[$attributeName]) && (string) $item[$attributeName] === $attributeValue) {
-                $matches[] = $item;
-            }
-        }
-        return $this->documentsToEntries($matches);
+        return $this->store->find($attribute, $value, true);
     }
 
     public function update(Passkey $passkey): Passkey
     {
         return Lock::exclusive(function () use ($passkey) {
             if ($this->exists('id', $passkey->getId())) {
-                self::$db->update($passkey->getId(), $passkey->getAttributes());
-                return $passkey;
+                return $this->store->update($passkey->getId(), $passkey->getAttributes());
             } else {
                 throw new Exception('EXCEPTION_ENTRY_NOT_EXIST');
             }
@@ -133,7 +100,7 @@ class PasskeyProvider implements PasskeyProviderInterface
         $id = trim(strtolower($id));
         Lock::exclusive(function () use ($id) {
             if ($this->exists('id', $id)) {
-                self::$db->delete($id);
+                $this->store->delete($id);
             } else {
                 throw new Exception('EXCEPTION_ENTRY_NOT_EXIST');
             }
@@ -143,21 +110,17 @@ class PasskeyProvider implements PasskeyProviderInterface
     public function deleteAll(): void
     {
         Lock::exclusive(function () {
-            self::$db->deleteAll();
+            $this->store->deleteAll();
         });
     }
 
-    private function documentsToEntries(array $items): array
+    /** @param array<string, mixed> $attributes */
+    private static function restore(array $attributes): Passkey
     {
-        $result = [];
-        foreach ($items as $item) {
-            $result[] = $this->documentToEntry($item);
+        $document = new StoredDocument($attributes);
+        if (!$document->has('credentialId') || !$document->has('userId')) {
+            throw new Exception('The passkey has no credential id or no user.');
         }
-        return $result;
-    }
-
-    private function documentToEntry(array $attributes): Passkey
-    {
         $passkey = new Passkey();
         $passkey->setAttributes($attributes);
         return $passkey;

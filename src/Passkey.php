@@ -1,6 +1,6 @@
 <?php
 
-namespace VoltCMS\UserAccess;
+namespace InStacks\UserAccess;
 
 use Exception;
 use Symfony\Component\Uid\Uuid;
@@ -30,10 +30,12 @@ class Passkey
     private string $credentialId = '';
     private string $publicKey = '';
     private int $signCount = 0;
+    /** @var list<string> */
     private array $transports = [];
     private string $attestationType = 'none';
     // Attestation certificates, PEM, leaf first. Empty for "none" attestation,
     // which is what passkeys are registered with.
+    /** @var list<string> */
     private array $trustPath = [];
     private string $aaguid = self::NIL_AAGUID;
     private ?bool $backupEligible = null;
@@ -131,19 +133,20 @@ class Passkey
         $this->signCount = $signCount;
     }
 
+    /** @return list<string> */
     public function getTransports(): array
     {
         return $this->transports;
     }
 
+    /** @param array<mixed> $transports */
     public function setTransports(array $transports): void
     {
-        foreach ($transports as $transport) {
-            if (!is_string($transport)) {
-                throw new Exception('EXCEPTION_INVALID_PASSKEY');
-            }
+        $strings = array_values(array_filter($transports, is_string(...)));
+        if (count($strings) !== count($transports)) {
+            throw new Exception('EXCEPTION_INVALID_PASSKEY');
         }
-        $this->transports = array_values($transports);
+        $this->transports = $strings;
     }
 
     public function getAttestationType(): string
@@ -156,19 +159,20 @@ class Passkey
         $this->attestationType = trim($attestationType);
     }
 
+    /** @return list<string> */
     public function getTrustPath(): array
     {
         return $this->trustPath;
     }
 
+    /** @param array<mixed> $trustPath */
     public function setTrustPath(array $trustPath): void
     {
-        foreach ($trustPath as $certificate) {
-            if (!is_string($certificate)) {
-                throw new Exception('EXCEPTION_INVALID_PASSKEY');
-            }
+        $strings = array_values(array_filter($trustPath, is_string(...)));
+        if (count($strings) !== count($trustPath)) {
+            throw new Exception('EXCEPTION_INVALID_PASSKEY');
         }
-        $this->trustPath = array_values($trustPath);
+        $this->trustPath = $strings;
     }
 
     // The authenticator model's AAGUID; all zeroes when the authenticator does
@@ -271,6 +275,7 @@ class Passkey
 
     // The view a "your passkeys" list needs. Leaves out the key material and
     // the counter: a browser has no use for them.
+    /** @return array<string, mixed> */
     public function toArray(): array
     {
         return [
@@ -283,6 +288,7 @@ class Passkey
         ];
     }
 
+    /** @return array<string, mixed> */
     public function getAttributes(): array
     {
         $attributes = [];
@@ -305,57 +311,26 @@ class Passkey
         return $attributes;
     }
 
+    /** @param array<string, mixed> $attributes */
     public function setAttributes(array $attributes): void
     {
-        if (array_key_exists('_id', $attributes)) {
-            $this->_id = $attributes['_id'];
-        }
-        // FileDB writes its timestamps as floats (round(microtime(true))).
-        if (array_key_exists('_created', $attributes)) {
-            $this->_created = (int) $attributes['_created'];
-        }
-        if (array_key_exists('_modified', $attributes)) {
-            $this->_modified = (int) $attributes['_modified'];
-        }
-        if (array_key_exists('userId', $attributes)) {
-            $this->setUserId($attributes['userId']);
-        }
-        if (array_key_exists('name', $attributes)) {
-            $this->setName($attributes['name']);
-        }
-        if (array_key_exists('credentialId', $attributes)) {
-            $this->setCredentialId($attributes['credentialId']);
-        }
-        if (array_key_exists('publicKey', $attributes)) {
-            $this->setPublicKey($attributes['publicKey']);
-        }
-        if (array_key_exists('signCount', $attributes)) {
-            $this->setSignCount($attributes['signCount']);
-        }
-        if (array_key_exists('transports', $attributes)) {
-            $this->setTransports($attributes['transports']);
-        }
-        if (array_key_exists('attestationType', $attributes)) {
-            $this->setAttestationType($attributes['attestationType']);
-        }
-        if (array_key_exists('trustPath', $attributes)) {
-            $this->setTrustPath($attributes['trustPath']);
-        }
-        if (array_key_exists('aaguid', $attributes)) {
-            $this->setAaguid($attributes['aaguid']);
-        }
-        if (array_key_exists('backupEligible', $attributes)) {
-            $this->setBackupEligible($attributes['backupEligible']);
-        }
-        if (array_key_exists('backupStatus', $attributes)) {
-            $this->setBackupStatus($attributes['backupStatus']);
-        }
-        if (array_key_exists('uvInitialized', $attributes)) {
-            $this->setUvInitialized($attributes['uvInitialized']);
-        }
-        if (array_key_exists('lastUsed', $attributes)) {
-            $this->setLastUsed($attributes['lastUsed']);
-        }
+        $document = new StoredDocument($attributes);
+        $this->_id = $document->string('_id', $this->_id);
+        $this->_created = $document->integer('_created', $this->_created);
+        $this->_modified = $document->integer('_modified', $this->_modified);
+        $this->setUserId($document->string('userId', $this->userId));
+        $this->setName($document->string('name', $this->name));
+        $this->setCredentialId($document->string('credentialId', $this->credentialId));
+        $this->setPublicKey($document->string('publicKey', $this->publicKey));
+        $this->setSignCount($document->integer('signCount', $this->signCount));
+        $this->setTransports($document->strings('transports', $this->transports));
+        $this->setAttestationType($document->string('attestationType', $this->attestationType));
+        $this->setTrustPath($document->strings('trustPath', $this->trustPath));
+        $this->setAaguid($document->string('aaguid', $this->aaguid));
+        $this->setBackupEligible($document->optionalBoolean('backupEligible', $this->backupEligible));
+        $this->setBackupStatus($document->optionalBoolean('backupStatus', $this->backupStatus));
+        $this->setUvInitialized($document->optionalBoolean('uvInitialized', $this->uvInitialized));
+        $this->setLastUsed($document->integer('lastUsed', $this->lastUsed));
     }
 
 }

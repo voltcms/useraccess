@@ -1,6 +1,6 @@
 <?php
 
-namespace VoltCMS\UserAccess;
+namespace InStacks\UserAccess;
 
 use Exception;
 
@@ -13,12 +13,18 @@ class User
     // not define must live in an extension namespace rather than at the top
     // level, so a SCIM client can tell core fields from deployment-specific
     // ones.
-    public const CUSTOM_SCHEMA = 'urn:ietf:params:scim:schemas:extension:voltcms:2.0:User';
+    public const CUSTOM_SCHEMA = 'urn:ietf:params:scim:schemas:extension:useraccess:3.0:User';
+    // The enterprise extension of RFC 7643 §4.3. Identity providers send it with
+    // every user, so it is accepted, but nothing in it is stored.
+    public const ENTERPRISE_SCHEMA = 'urn:ietf:params:scim:schemas:extension:enterprise:2.0:User';
     // Password policy. 8 is the minimum length; 72 is the byte limit of bcrypt
     // (PASSWORD_DEFAULT) — anything longer is silently truncated by the hash, so
     // it is rejected rather than accepted with a misleading tail.
     public const PASSWORD_MIN_LENGTH = 8;
     public const PASSWORD_MAX_LENGTH = 72;
+    // A well-formed hash of nothing in particular, checked when there is no real
+    // one, so that response timing does not reveal which accounts exist.
+    private const DUMMY_PASSWORD_HASH = '$2y$12$KicAYtxg.xPBfMWVd9T/Je38Cmw1QcI70kW91CMD9L0zkpaR3YRpy';
     // Names a custom attribute may not take: every key getAttributes() manages
     // plus the SCIM aliases the entity understands. Without this a custom
     // attribute called "passwordHash" would ride the attribute map straight
@@ -30,11 +36,10 @@ class User
         'customAttributes',
     ];
     private string $_id = '';
-    // $_created / $_modified stay untyped: FileDB stores them as integer
-    // timestamps but the entity initializes them to '', and a string type would
-    // silently coerce the timestamps written back in getAttributes().
-    private $_created = '';
-    private $_modified = '';
+    // Unix timestamps; 0 until the entity is stored.
+    private int $_created = 0;
+    private int $_modified = 0;
+    /** @var list<string> */
     private array $schemas = [self::SCHEMA];
     private string $userName = '';
     private string $displayName = '';
@@ -44,32 +49,24 @@ class User
     private bool $active = true;
     private string $passwordHash = '';
     private int $loginAttempts = 0;
-    private bool $admin = false;
     /** @var array<string, scalar|null|array<int, scalar|null>> */
     private array $customAttributes = [];
-
-    // "emails": [
-    //     {
-    //       "value": "bjensen@example.com",
-    //       "type": "work",
-    //       "primary": true
-    //     }
-    //   ]
-
-    // "meta": {
-    //     "resourceType": "User",
-    //     "created": "2010-01-23T04:56:22Z",
-    //     "lastModified": "2011-05-13T04:42:34Z",
-    //     "version": "W\/\"3694e05e9dff590\"",
-    //     "location":
-    //      "https://example.com/Users/2819c223-7f76-453a-919d-413861904646"
-    //   }
-
-    //////////////////////////////////////////////////
 
     public function getId(): string
     {
         return $this->_id;
+    }
+
+    public function getModified(): int
+    {
+        return $this->_modified;
+    }
+
+    // An entity tag for the current state. Weak, because the response also
+    // depends on the address it is requested under.
+    public function getVersion(): string
+    {
+        return 'W/"' . md5((string) json_encode($this->getAttributes(), JSON_INVALID_UTF8_SUBSTITUTE)) . '"';
     }
 
     public function getUserName(): string
@@ -77,8 +74,13 @@ class User
         return $this->userName;
     }
 
+    // The name the user already has always passes: an account stored under an
+    // earlier, looser rule can then still be edited without renaming it.
     public function setUserName(string $userName): void
     {
+        if ($userName !== '' && $userName === $this->userName) {
+            return;
+        }
         if (!preg_match(Sanitizer::REGEX_NAME, $userName)) {
             throw new Exception('EXCEPTION_INVALID_USER_NAME');
         }
@@ -129,6 +131,7 @@ class User
         $this->email = $email;
     }
 
+    /** @return list<string> */
     public function getEmails(): array
     {
         return [$this->getEmail()];
@@ -159,6 +162,14 @@ class User
         $this->passwordHash = trim($passwordHash);
     }
 
+    // Changes whenever the password does, without giving the hash away. A
+    // session keeps it to notice that the password it was opened with is no
+    // longer the current one.
+    public function getPasswordFingerprint(): string
+    {
+        return hash('sha256', $this->passwordHash);
+    }
+
     public static function hashPassword(string $password): string
     {
         self::validatePassword($password);
@@ -167,19 +178,30 @@ class User
 
     // Enforces the password policy. Throws EXCEPTION_INVALID_PASSWORD when the
     // (already trimmed) password is empty, shorter than PASSWORD_MIN_LENGTH, or
-    // longer than PASSWORD_MAX_LENGTH bytes. setPasswordHash bypasses this on
+    // longer than PASSWORD_MAX_LENGTH bytes, or contains a NUL byte, which bcrypt
+    // cannot hash. setPasswordHash bypasses this on
     // purpose — it stores an already-hashed value, not a plaintext password.
     public static function validatePassword(string $password): void
     {
         $length = strlen($password);
-        if ($length < self::PASSWORD_MIN_LENGTH || $length > self::PASSWORD_MAX_LENGTH) {
+        if ($length < self::PASSWORD_MIN_LENGTH || $length > self::PASSWORD_MAX_LENGTH || str_contains($password, "\0")) {
             throw new Exception('EXCEPTION_INVALID_PASSWORD');
         }
     }
 
     public function verifyPassword(string $password): bool
     {
+        if ($this->passwordHash === '') {
+            self::verifyPasswordOfNobody($password);
+            return false;
+        }
         return password_verify(trim($password), $this->passwordHash);
+    }
+
+    // Takes as long as verifyPassword(), for a sign-in that names no user.
+    public static function verifyPasswordOfNobody(string $password): void
+    {
+        password_verify(trim($password), self::DUMMY_PASSWORD_HASH);
     }
 
     public function isMemberOf(string $group): bool
@@ -218,6 +240,7 @@ class User
 
     // Replaces the whole set. Later entries win over earlier ones that differ
     // only in case, since SCIM attribute names are case-insensitive.
+    /** @param array<mixed> $customAttributes */
     public function setCustomAttributes(array $customAttributes): void
     {
         $validated = [];
@@ -299,6 +322,7 @@ class User
     // Values stay JSON-simple: a scalar, null, or a flat list of those. Nested
     // objects are rejected so the stored documents keep a predictable shape and
     // a custom value can never smuggle in a whole object graph.
+    /** @return scalar|null|array<int, scalar|null> */
     private static function validateCustomAttributeValue(mixed $value): mixed
     {
         if ($value === null || is_scalar($value)) {
@@ -317,14 +341,15 @@ class User
 
     public function isAdmin(): bool
     {
-        return $this->isMemberOf('Administrators');
+        return $this->isMemberOf(GroupProvider::ADMINISTRATORS);
     }
 
     public function getLocation(): string
     {
-        return (Utils::isHttps() ? 'https' : 'http') . "://$_SERVER[HTTP_HOST]" . str_replace('index.php', '', $_SERVER['SCRIPT_NAME']) . 'scim/users/' . $this->_id;
+        return Utils::getBaseUrl() . 'scim/users/' . $this->_id;
     }
 
+    /** @return array<string, mixed> */
     public function getAttributes(): array
     {
         $attributes = [];
@@ -344,124 +369,123 @@ class User
         return $attributes;
     }
 
-    public function toSCIM(bool $includeEtagLastModified = false): array
+    /** @return array<string, mixed> */
+    public function toSCIM(): array
     {
-        $result = $this->getAttributes();
-        $etag = md5(json_encode($result));
-        $result['schemas'] = [self::SCHEMA];
-        $result['id'] = $result['_id'];
-        $result['name'] = [
-            'familyName' => $result['familyName'],
-            'givenName' => $result['givenName']
+        $result = [
+            'schemas' => [self::SCHEMA],
+            'id' => $this->_id,
+            'userName' => $this->userName,
+            'displayName' => $this->displayName,
+            'name' => [
+                'familyName' => $this->familyName,
+                'givenName' => $this->givenName,
+            ],
+            'active' => $this->active,
+            'meta' => [
+                'resourceType' => self::RESOURCE_TYPE,
+                'created' => date(DATE_ATOM, $this->_created),
+                'lastModified' => date(DATE_ATOM, $this->_modified),
+                'version' => $this->getVersion(),
+                'location' => $this->getLocation(),
+            ],
         ];
-        $result['emails'] = [[
-            'type' => 'work',
-            'primary' => 'true',
-            'value' => $result['email']
-        ]];
+        if ($this->email !== '') {
+            $result['emails'] = [['type' => 'work', 'primary' => true, 'value' => $this->email]];
+        }
         // Custom attributes are only advertised when there are any: an empty
         // extension object would make every response claim a schema it does not
         // actually carry.
-        if (!empty($result['customAttributes'])) {
+        if ($this->customAttributes !== []) {
             $result['schemas'][] = self::CUSTOM_SCHEMA;
-            $result[self::CUSTOM_SCHEMA] = $result['customAttributes'];
+            $result[self::CUSTOM_SCHEMA] = $this->customAttributes;
         }
-        $result['meta'] = [
-            'resourceType' => self::RESOURCE_TYPE,
-            'created' => date(DATE_ATOM, $result['_created']),
-            'lastModified' => date(DATE_ATOM, $result['_modified']),
-            'version' => $etag,
-            'location' => (Utils::isHttps() ? 'https' : 'http') . "://$_SERVER[HTTP_HOST]" . str_replace('index.php', '', $_SERVER['SCRIPT_NAME']) . 'scim/users/' . $result['id']
-        ];
-        if ($includeEtagLastModified) {
-            $result['etagLastModified'] = $result['_modified'];
-        }
-        unset($result['_id']);
-        unset($result['_created']);
-        unset($result['_modified']);
-        unset($result['familyName']);
-        unset($result['givenName']);
-        unset($result['email']);
-        unset($result['passwordHash']);
-        unset($result['loginAttempts']);
-        unset($result['customAttributes']);
         return $result;
     }
 
+    // Restores a stored document, whose keys are those of getAttributes(). It
+    // was validated when it was written, so what it holds is taken as it is:
+    // tightening a rule must not make existing accounts unreadable. Input from
+    // anywhere else goes through the setters or fromSCIM().
+    /** @param array<string, mixed> $attributes */
     public function setAttributes(array $attributes): void
     {
-        if (array_key_exists('schemas', $attributes)) {
-            $this->schemas = $attributes['schemas'];
+        $document = new StoredDocument($attributes);
+        $this->_id = $document->string('_id', $this->_id);
+        $this->_created = $document->integer('_created', $this->_created);
+        $this->_modified = $document->integer('_modified', $this->_modified);
+        $this->schemas = $document->strings('schemas', $this->schemas);
+        $this->userName = $document->string('userName', $this->userName);
+        $this->displayName = $document->string('displayName', $this->displayName);
+        $this->familyName = $document->string('familyName', $this->familyName);
+        $this->givenName = $document->string('givenName', $this->givenName);
+        $this->email = $document->string('email', $this->email);
+        $this->active = $document->boolean('active', $this->active);
+        $this->passwordHash = $document->string('passwordHash', $this->passwordHash);
+        $this->loginAttempts = $document->integer('loginAttempts', $this->loginAttempts);
+        $customAttributes = [];
+        foreach ($document->values('customAttributes', $this->customAttributes) as $name => $value) {
+            $customAttributes[(string) $name] = self::validateCustomAttributeValue($value);
         }
-        if (array_key_exists('_id', $attributes)) {
-            $this->_id = $attributes['_id'];
-        }
+        $this->customAttributes = $customAttributes;
+    }
+
+    // Takes over what a client sent, through the validating setters. Only the
+    // attributes named here are read, so a payload never reaches the managed
+    // fields above. An attribute the client leaves out keeps its value.
+    /** @param array<string, mixed> $attributes */
+    public function fromSCIM(array $attributes): void
+    {
         if (array_key_exists('userName', $attributes)) {
-            $this->setUserName($attributes['userName']);
+            $this->setUserName(Sanitizer::requireString($attributes['userName']));
         }
         if (array_key_exists('displayName', $attributes)) {
-            $this->setDisplayName($attributes['displayName']);
-        }
-        if (array_key_exists('familyName', $attributes)) {
-            $this->setFamilyName($attributes['familyName']);
-        }
-        if (array_key_exists('givenName', $attributes)) {
-            $this->setGivenName($attributes['givenName']);
+            $this->setDisplayName(Sanitizer::requireString($attributes['displayName']));
         }
         if (array_key_exists('name', $attributes) && is_array($attributes['name'])) {
-
             if (array_key_exists('familyName', $attributes['name'])) {
-                $this->setFamilyName($attributes['name']['familyName']);
+                $this->setFamilyName(Sanitizer::requireString($attributes['name']['familyName']));
             }
             if (array_key_exists('givenName', $attributes['name'])) {
-                $this->setGivenName($attributes['name']['givenName']);
+                $this->setGivenName(Sanitizer::requireString($attributes['name']['givenName']));
             }
         }
-        if (array_key_exists('passwordHash', $attributes)) {
-            $this->setPasswordHash($attributes['passwordHash']);
-        } elseif (array_key_exists('password', $attributes)) {
-            $this->setPassword($attributes['password']);
+        if (array_key_exists('emails', $attributes)) {
+            $this->setEmail(self::emailFromSCIM($attributes['emails']));
         }
-        if (array_key_exists('email', $attributes)) {
-            $this->setEmail($attributes['email']);
-        } elseif (array_key_exists('emails', $attributes) && is_array($attributes['emails'])) {
-            if ($attributes['emails'] && count($attributes['emails']) > 0) {
-                $this->setEmail($attributes['emails'][0]['value']);
-            }
+        if (array_key_exists('password', $attributes)) {
+            $this->setPassword(Sanitizer::requireString($attributes['password']));
         }
         if (array_key_exists('active', $attributes)) {
-            $this->setActive($attributes['active']);
+            $this->setActive(Sanitizer::requireBoolean($attributes['active']));
         }
-        if (array_key_exists('loginAttempts', $attributes)) {
-            $this->setLoginAttempts($attributes['loginAttempts']);
-        }
-        // 'customAttributes' is the stored shape (FileDB documents); the
-        // CUSTOM_SCHEMA key is the same map as it arrives over SCIM. Either one
-        // replaces the whole set; omitting both leaves the stored attributes
+        // Replaces the whole set. Omitting it leaves the stored attributes
         // untouched, so a PUT that says nothing about them does not wipe them.
-        if (array_key_exists('customAttributes', $attributes)) {
-            if (!is_array($attributes['customAttributes'])) {
-                throw new Exception('EXCEPTION_INVALID_ATTRIBUTE_VALUE');
-            }
-            $this->setCustomAttributes($attributes['customAttributes']);
-        }
         if (array_key_exists(self::CUSTOM_SCHEMA, $attributes)) {
             if (!is_array($attributes[self::CUSTOM_SCHEMA])) {
                 throw new Exception('EXCEPTION_INVALID_ATTRIBUTE_VALUE');
             }
             $this->setCustomAttributes($attributes[self::CUSTOM_SCHEMA]);
         }
-        if (array_key_exists('_created', $attributes)) {
-            $this->_created = $attributes['_created'];
-        }
-        if (array_key_exists('_modified', $attributes)) {
-            $this->_modified = $attributes['_modified'];
-        }
     }
 
-    public function fromSCIM(array $attributes): void
+    // A user has one e-mail address here, while SCIM's 'emails' is a list of
+    // objects. Accepts that list, a single such object or the bare address, as
+    // clients send all three; an empty list means no address, and of several
+    // the primary one counts.
+    public static function emailFromSCIM(mixed $value): string
     {
-        $this->setAttributes($attributes);
+        if ($value === []) {
+            return '';
+        }
+        if (is_array($value) && array_is_list($value)) {
+            $primary = array_filter($value, fn(mixed $email): bool => is_array($email) && in_array($email['primary'] ?? false, [true, 'true', 'True'], true));
+            $value = $primary === [] ? $value[0] : reset($primary);
+        }
+        if (is_array($value)) {
+            $value = $value['value'] ?? null;
+        }
+        return Sanitizer::requireString($value);
     }
 
 }

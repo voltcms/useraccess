@@ -1,12 +1,12 @@
 <?php
 
 use PHPUnit\Framework\TestCase;
-use VoltCMS\UserAccess\GroupProvider;
-use VoltCMS\UserAccess\Passkey;
-use VoltCMS\UserAccess\PasskeyProvider;
-use VoltCMS\UserAccess\User;
-use VoltCMS\UserAccess\UserProvider;
-use VoltCMS\UserAccess\Utils;
+use InStacks\UserAccess\GroupProvider;
+use InStacks\UserAccess\Passkey;
+use InStacks\UserAccess\PasskeyProvider;
+use InStacks\UserAccess\User;
+use InStacks\UserAccess\UserProvider;
+use InStacks\UserAccess\Utils;
 
 class PasskeyProviderTest extends TestCase
 {

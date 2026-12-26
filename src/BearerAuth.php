@@ -1,6 +1,6 @@
 <?php
 
-namespace VoltCMS\UserAccess;
+namespace InStacks\UserAccess;
 
 // Stateless OAuth 2.0 Bearer-token authentication for the SCIM API.
 //
@@ -19,8 +19,10 @@ namespace VoltCMS\UserAccess;
 // transient misconfiguration while adding no real protection against guessing.
 class BearerAuth
 {
+    /** @var list<string> */
     private array $tokenHashes = [];
 
+    /** @param array<string> $tokens */
     public function __construct(array $tokens = [])
     {
         $this->setTokens($tokens);
@@ -28,11 +30,12 @@ class BearerAuth
 
     // Configures the accepted tokens. Empty/blank entries are ignored. Tokens
     // are stored as SHA-256 digests, never in plaintext.
+    /** @param array<string> $tokens */
     public function setTokens(array $tokens): void
     {
         $this->tokenHashes = [];
         foreach ($tokens as $token) {
-            $token = trim((string) $token);
+            $token = trim($token);
             if ($token === '') {
                 continue;
             }
@@ -49,10 +52,7 @@ class BearerAuth
     // Apache `REDIRECT_` fallback (same passthrough HeaderAuth relies on).
     public static function extractToken(): ?string
     {
-        $authorizationHeader = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-        if ($authorizationHeader === '') {
-            $authorizationHeader = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
-        }
+        $authorizationHeader = Utils::getServerVariable('HTTP_AUTHORIZATION') ?: Utils::getServerVariable('REDIRECT_HTTP_AUTHORIZATION');
         if (!str_starts_with($authorizationHeader, 'Bearer ')) {
             return null;
         }

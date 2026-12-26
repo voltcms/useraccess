@@ -1,8 +1,8 @@
 <?php
 
 use \PHPUnit\Framework\TestCase;
-use \VoltCMS\UserAccess\Utils;
-use \VoltCMS\UserAccess\SessionAuth;
+use \InStacks\UserAccess\Utils;
+use \InStacks\UserAccess\SessionAuth;
 
 class UtilsTest extends TestCase
 {
@@ -92,7 +92,90 @@ class UtilsTest extends TestCase
         // '+' and '/' belong to standard base64, not base64url.
         $this->assertNull(Utils::base64UrlDecode('+/8'));
         $this->assertNull(Utils::base64UrlDecode('ab cd'));
+        $this->assertNull(Utils::base64UrlDecode("-_8\n"));
         $this->assertNull(Utils::base64UrlDecode('A'));
+    }
+
+    private function sessionAuth(bool $loggedIn, bool $isMember): SessionAuth
+    {
+        $sessionAuth = $this->createStub(SessionAuth::class);
+        $sessionAuth->method('isLoggedIn')->willReturn($loggedIn);
+        $sessionAuth->method('isMemberOfGroup')->willReturn($isMember);
+        return $sessionAuth;
+    }
+
+    public function testAPageForNonMembersIsClosedToMembers(): void
+    {
+        $status = Utils::ACCESS_STATUS_LOGGED_IN_NOT_MEMBER_OF_GROUP;
+
+        $this->assertFalse(Utils::isPageAccessible($this->sessionAuth(true, true), $status, '', 'Team'));
+        $this->assertTrue(Utils::isPageAccessible($this->sessionAuth(true, false), $status, '', 'Team'));
+        $this->assertFalse(Utils::isPageAccessible($this->sessionAuth(false, false), $status, '', 'Team'));
+    }
+
+    public function testAPageForMembersIsClosedToEverybodyElse(): void
+    {
+        $status = Utils::ACCESS_STATUS_LOGGED_IN_MEMBER_OF_GROUP;
+
+        $this->assertTrue(Utils::isPageAccessible($this->sessionAuth(true, true), $status, 'Team', ''));
+        $this->assertFalse(Utils::isPageAccessible($this->sessionAuth(true, false), $status, 'Team', ''));
+        $this->assertFalse(Utils::isPageAccessible($this->sessionAuth(false, false), $status, 'Team', ''));
+    }
+
+    public function testOnlyAPageForEveryoneNeedsNoSignIn(): void
+    {
+        $this->assertTrue(Utils::isPageAccessible($this->sessionAuth(false, false), Utils::ACCESS_STATUS_EVERYONE, '', ''));
+        $this->assertFalse(Utils::isPageAccessible($this->sessionAuth(false, false), Utils::ACCESS_STATUS_LOGGED_IN, '', ''));
+        $this->assertTrue(Utils::isPageAccessible($this->sessionAuth(true, false), Utils::ACCESS_STATUS_LOGGED_IN, '', ''));
+    }
+
+    public function testTheRedirectCarriesTheWholeRequestUriAsOneParameter(): void
+    {
+        $this->assertSame('/login.php?ref=%2Fpage%3Fa%3D1%26b%3D2%23x%0A', Utils::withReference('/login.php', "/page?a=1&b=2#x\n"));
+        $this->assertSame('/login.php?lang=de&ref=%2Fpage', Utils::withReference('/login.php?lang=de', '/page'));
+    }
+
+    // The login page sends the user back there, so it must stay on this site.
+    public function testTheRedirectOnlyRefersToThisSite(): void
+    {
+        $this->assertSame('/login.php?ref=%2Fother.example%2F', Utils::withReference('/login.php', '//other.example/'));
+        $this->assertSame('/login.php?ref=%2Fother.example%2F', Utils::withReference('/login.php', '/\\other.example/'));
+        $this->assertSame('/login.php?ref=%2F', Utils::withReference('/login.php', 'http://other.example/'));
+    }
+
+    // Whether a request with these server variables counts as HTTPS.
+    private static function isHttps(array $server): bool
+    {
+        $backup = $_SERVER;
+        $_SERVER = $server;
+        try {
+            return Utils::isHttps();
+        } finally {
+            $_SERVER = $backup;
+        }
+    }
+
+    public function testHttpsIsWhatTheServerSaysNotTheClient(): void
+    {
+        $this->assertTrue(self::isHttps(['HTTPS' => 'on']));
+        $this->assertFalse(self::isHttps(['HTTPS' => 'off']));
+        $this->assertFalse(self::isHttps([]));
+        $this->assertFalse(self::isHttps(['HTTP_X_FORWARDED_PROTO' => 'https']));
+        $this->assertFalse(self::isHttps(['HTTP_X_FORWARDED_SSL' => 'on']));
+        // Some servers take the port from the Host header.
+        $this->assertFalse(self::isHttps(['SERVER_PORT' => '443']));
+    }
+
+    public function testForwardedHeadersCountOnceTheHostTrustsItsProxy(): void
+    {
+        Utils::setTrustForwardedHeaders(true);
+        try {
+            $this->assertTrue(self::isHttps(['HTTP_X_FORWARDED_PROTO' => 'https']));
+            $this->assertTrue(self::isHttps(['HTTP_X_FORWARDED_SSL' => 'on']));
+            $this->assertFalse(self::isHttps(['HTTP_X_FORWARDED_PROTO' => 'http']));
+        } finally {
+            Utils::setTrustForwardedHeaders(false);
+        }
     }
 
 }

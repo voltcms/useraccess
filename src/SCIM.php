@@ -1,13 +1,39 @@
 <?php
 
-namespace VoltCMS\UserAccess;
+namespace InStacks\UserAccess;
 
-use Exception;
 use Bramus\Router\Router;
+use Exception;
+use Throwable;
 
 class SCIM
 {
     public const MAX_FILTER_RESULTS = 200;
+    // What a list may be filtered by: the SCIM attribute name in lower case and
+    // the attribute the provider stores it under. Anything not listed is
+    // refused, so a filter cannot be used to probe managed fields.
+    private const USER_FILTERS = [
+        'id' => 'id',
+        'username' => 'userName',
+        'displayname' => 'displayName',
+        'name.familyname' => 'familyName',
+        'name.givenname' => 'givenName',
+        'emails' => 'email',
+        'emails.value' => 'email',
+        'email' => 'email',
+        'active' => 'active',
+    ];
+    // User attributes of RFC 7643 §4.1 by type. Most are accepted but not
+    // stored; User::fromSCIM() decides which are.
+    private const USER_STRINGS = [
+        'externalId', 'displayName', 'nickName', 'profileUrl', 'title', 'userType',
+        'preferredLanguage', 'locale', 'timezone', 'password',
+    ];
+    private const USER_LISTS = [
+        'emails', 'phoneNumbers', 'ims', 'photos', 'addresses', 'groups', 'entitlements',
+        'roles', 'x509Certificates',
+    ];
+    private const GROUP_FILTERS = ['id' => 'id', 'displayname' => 'displayName'];
 
     private UserProviderInterface $userProvider;
     private GroupProviderInterface $groupProvider;
@@ -38,9 +64,9 @@ class SCIM
     }
 
     // Enables audit logging of administrative actions (create/update/patch/
-    // delete of users and groups) to an append-only JSON-Lines file in
-    // $directory. Off by default. The directory holds usernames and actor IPs,
-    // so keep it outside the web root.
+    // delete of users and groups) and of failed HTTP Basic and Bearer sign-ins to
+    // an append-only JSON-Lines file in $directory. Off by default. The directory
+    // holds usernames and actor IPs, so keep it outside the web root.
     public function setAuditLogDirectory(string $directory): void
     {
         $this->auditLog = new AuditLog($directory);
@@ -57,6 +83,7 @@ class SCIM
     // the provisioning service (admin), which is how IdPs such as Okta and
     // Entra/Azure AD provision over SCIM. Tokens are held only as hashes. This
     // is opt-in and additive: session and HTTP Basic auth keep working.
+    /** @param array<string> $tokens */
     public function setBearerTokens(array $tokens): void
     {
         $this->bearerAuth->setTokens($tokens);
@@ -74,58 +101,89 @@ class SCIM
         $this->hstsIncludeSubDomains = $hstsIncludeSubDomains;
     }
 
+    // Answers the current request. Every refusal arrives here as a
+    // SCIMException; anything else is a fault of ours, whose detail goes to the
+    // log and never to the client.
     public function runRouter(): void
     {
         $this->installErrorHandling();
-        $this->enforceTransportSecurity();
+        $bufferLevel = ob_get_level();
+        try {
+            $this->enforceTransportSecurity();
+            $this->authorize();
+            $this->registerRoutes();
+            $this->router->run();
+        } catch (SCIMException $e) {
+            $this->emitError($e->getStatus(), $e->getMessage(), $bufferLevel);
+        } catch (Throwable $e) {
+            error_log('SCIM uncaught exception: ' . $e);
+            $this->emitError(500, 'An internal server error occurred.', $bufferLevel);
+        }
+    }
 
+    // Requires an administrator (session or HTTP Basic) or a valid Bearer
+    // token, unless the host switched enforcement off.
+    private function authorize(): void
+    {
+        if (!$this->enforceAuthentication) {
+            return;
+        }
+        $this->loggedInUser = $this->sessionAuth->getLoggedInUser();
+        $method = 'session';
+        if (!$this->loggedInUser) {
+            $this->loggedInUser = HeaderAuth::checkBasicAuthentication($this->userProvider, $this->sessionAuth->getThrottle(), $this->auditLog);
+            $method = 'basic';
+        }
+        if ($this->loggedInUser) {
+            // Session or HTTP Basic identified a user: require admin rights.
+            if (!$this->loggedInUser->isAdmin()) {
+                $this->throwError(403, 'Forbidden');
+            }
+            // A browser attaches the session cookie by itself, also to a request
+            // another site makes, so a change needs the token only our own page
+            // knows. Basic and Bearer credentials are put there by the client.
+            if ($method === 'session' && !in_array(Utils::getServerVariable('REQUEST_METHOD'), ['GET', 'HEAD', 'OPTIONS'], true)
+                && !$this->sessionAuth->isValidCsrfToken(Utils::getServerVariable(SessionAuth::HTTP_X_CSRF_TOKEN))) {
+                $this->throwError(403, 'The X-CSRF-Token header is missing or does not match the session.');
+            }
+            $this->auditActor = $this->loggedInUser->getUserName();
+            $this->auditActorType = $method;
+        } elseif ($this->bearerAuth->authenticate()) {
+            // A valid Bearer token authorizes the request as the
+            // provisioning service (admin) without a per-user lookup.
+            $this->auditActor = 'bearer-token';
+            $this->auditActorType = 'bearer';
+        } else {
+            if (BearerAuth::extractToken() !== null) {
+                $this->auditLog->recordSignIn('bearer', null, 'credentials');
+            }
+            $this->throwError(401, 'Unauthorized');
+        }
+    }
+
+    private function registerRoutes(): void
+    {
         $this->router->set404(function () {
-            //header('HTTP/1.1 404 Not Found');
-            // ... do something special here
             $this->throwError(404, 'Not Found');
         });
-
-        if ($this->enforceAuthentication) {
-            $this->loggedInUser = $this->sessionAuth->getLoggedInUser();
-            $method = 'session';
-            if (!$this->loggedInUser) {
-                $this->loggedInUser = HeaderAuth::checkBasicAuthentication($this->userProvider);
-                $method = 'basic';
-            }
-            if ($this->loggedInUser) {
-                // Session or HTTP Basic identified a user: require admin rights.
-                if (!$this->loggedInUser->isAdmin()) {
-                    $this->throwError(403, 'Forbidden');
-                }
-                $this->auditActor = $this->loggedInUser->getUserName();
-                $this->auditActorType = $method;
-            } elseif ($this->bearerAuth->authenticate()) {
-                // A valid Bearer token authorizes the request as the
-                // provisioning service (admin) without a per-user lookup.
-                $this->auditActor = 'bearer-token';
-                $this->auditActorType = 'bearer';
-            } else {
-                $this->throwError(401, 'Unauthorized');
-            }
-        }
 
         // Users
         $this->router->get('/scim/users', function () {
             $this->listUsers($_GET);
         });
         $this->router->post('/scim/users', function () {
-            $this->createUser(file_get_contents('php://input'));
+            $this->createUser($this->requestBody());
         });
-        $this->router->get('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
+        $this->router->get('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
             $this->getUser($id);
         });
-        $this->router->put('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
-            $this->putUser(file_get_contents('php://input'), $id);
+        $this->router->put('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
+            $this->putUser($this->requestBody(), $id);
         });
-        $this->router->patch('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
-            $this->patchUser(file_get_contents('php://input'), $id);
+        $this->router->patch('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
+            $this->patchUser($this->requestBody(), $id);
         });
-        $this->router->delete('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
+        $this->router->delete('/scim/users/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
             $this->deleteUser($id);
         });
 
@@ -134,18 +192,18 @@ class SCIM
             $this->listGroups($_GET);
         });
         $this->router->post('/scim/groups', function () {
-            $this->createGroup(file_get_contents('php://input'));
+            $this->createGroup($this->requestBody());
         });
-        $this->router->get('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
+        $this->router->get('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
             $this->getGroup($id);
         });
-        $this->router->put('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
-            $this->putGroup(file_get_contents('php://input'), $id);
+        $this->router->put('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
+            $this->putGroup($this->requestBody(), $id);
         });
-        $this->router->patch('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
-            $this->patchGroup(file_get_contents('php://input'), $id);
+        $this->router->patch('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
+            $this->patchGroup($this->requestBody(), $id);
         });
-        $this->router->delete('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function ($id) {
+        $this->router->delete('/scim/groups/([a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12})', function (string $id) {
             $this->deleteGroup($id);
         });
 
@@ -160,13 +218,13 @@ class SCIM
         $this->router->get('/scim/ResourceTypes', function () {
             $this->showResourceTypes(null);
         });
-        $this->router->get('/scim/ResourceTypes/([A-Za-z]+)', function ($id) {
+        $this->router->get('/scim/ResourceTypes/([A-Za-z]+)', function (string $id) {
             $this->showResourceTypes($id);
         });
         $this->router->get('/scim/Schemas', function () {
             $this->showSchemas(null);
         });
-        $this->router->get('/scim/Schemas/(.+)', function ($id) {
+        $this->router->get('/scim/Schemas/(.+)', function (string $id) {
             $this->showSchemas($id);
         });
 
@@ -178,653 +236,327 @@ class SCIM
         // Bulk and sort remain unsupported (advertised as such in
         // ServiceProviderConfig); filtering supports a single `attribute eq
         // "value"` expression.
+    }
 
-        $this->router->run();
+    private function requestBody(): string
+    {
+        return (string) file_get_contents('php://input');
     }
 
     public function createUser(string $requestBody): void
     {
-        $requestBody = $this->parseUserPayload(json_decode($requestBody, 1));
+        $attributes = $this->parseUserPayload(json_decode($requestBody, true));
         $user = new User();
-        $attributes = [];
-        foreach ($requestBody as $key => $value) {
-            // if ($key == "schemas")
-            //     foreach ($value as $val)
-            //         $this->db->addResourceSchema($userID, $val);
-            if (in_array($key, ['id', 'groups', 'meta', 'schemas'])) {
-                continue;
-            }
-            $attributes[$key] = $value;
-        }
-        try {
-            // fromSCIM runs the entity setters, which validate (email format,
-            // username charset, non-empty password) and throw EXCEPTION_* codes;
-            // keep it inside the try so those become clean 4xx responses instead
-            // of an uncaught fatal.
+        // fromSCIM runs the entity setters, which validate (email format,
+        // username charset, password policy) and throw EXCEPTION_* codes, so it
+        // belongs inside the conversion as much as the provider call does.
+        $user = $this->convertExceptions('user.create', function () use ($user, $attributes): User {
             $user->fromSCIM($attributes);
-            $user = $this->userProvider->create($user);
-        } catch (Exception $e) {
-            error_log('createUser failed: ' . $e->getMessage());
-            switch ($e->getMessage()) {
-                case 'EXCEPTION_USER_ALREADY_EXIST':
-                    $this->throwError(409, 'User with username ' . $user->getUserName() . ' already exists.');
-                case 'EXCEPTION_DUPLICATE_EMAIL':
-                    $this->throwError(409, 'User with email ' . $user->getEmail() . ' already exists.');
-                case 'EXCEPTION_INVALID_EMAIL':
-                    $this->throwError(400, "The 'emails' value is not a valid email address.");
-                case 'EXCEPTION_INVALID_USER_NAME':
-                    $this->throwError(400, "The 'userName' value contains invalid characters.");
-                case 'EXCEPTION_INVALID_PASSWORD':
-                case 'EXCEPTION_INVALID_ATTRIBUTE_NAME':
-                case 'EXCEPTION_RESERVED_ATTRIBUTE_NAME':
-                case 'EXCEPTION_INVALID_ATTRIBUTE_VALUE':
-                    $this->throwError(400, $this->messageForException($e->getMessage()));
-                default:
-                    // Never surface raw internal exception codes to the client.
-                    $this->throwError(500, 'The user could not be created due to an internal error.');
-            }
-        }
+            return $this->userProvider->create($user);
+        });
         $this->writeAudit('user.create', 'User', $user->getId(), $user->getUserName());
-        $payload = $user->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload, 201);
+        $this->emitEntity($user, 201);
     }
 
-    public function getUser(string $userID, string $isIncluded = ''): void
+    public function getUser(string $userID): void
     {
-        if (!$this->userProvider->exists('id', $userID)) {
-            $this->throwError(404, 'Selected user does not exist.');
-        }
-        $user = $this->userProvider->read('id', $userID);
-        $payload = $user->toSCIM(true);
-        header('Etag: ' . $payload['meta']['version']);
-        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $payload['etagLastModified']) . ' GMT');
-        unset($payload['etagLastModified']);
-
-        // $payload['schemas'] = $schemas;
-        // $payload['id'] = $userID;
-
-        // $payload['userName'] = $attributes['userName'];
-
-        // if(isset($attributes['externalId']))
-        //     $payload['externalId'] = $attributes['externalId'];
-
-        // if(isset($attributes['name']))
-        //     $payload['name'] = $attributes['name'];
-
-        // if(isset($attributes['displayName']))
-        //     $payload['displayName'] = $attributes['displayName'];
-
-        // if(isset($attributes['nickName']))
-        //     $payload['nickName'] = $attributes['nickName'];
-
-        // if(isset($attributes['profileUrl']))
-        //     $payload['profileUrl'] = $attributes['profileUrl'];
-
-        // if(isset($attributes['title']))
-        //     $payload['title'] = $attributes['title'];
-
-        // if(isset($attributes['userType']))
-        //     $payload['userType'] = $attributes['userType'];
-
-        // if(isset($attributes['preferredLanguage']))
-        //     $payload['preferredLanguage'] = $attributes['preferredLanguage'];
-
-        // if(isset($attributes['locale']))
-        //     $payload['locale'] = $attributes['locale'];
-
-        // if(isset($attributes['timezone']))
-        //     $payload['timezone'] = $attributes['timezone'];
-
-        // if(isset($attributes['active']))
-        //     $payload['active'] = $attributes['active'];
-
-        // if(isset($attributes['emails']))
-        //     $payload['emails'] = $attributes['emails'];
-
-        // if(isset($attributes['phoneNumbers']))
-        //     $payload['phoneNumbers'] = $attributes['phoneNumbers'];
-
-        // if(isset($attributes['ims']))
-        //     $payload['ims'] = $attributes['ims'];
-
-        // if(isset($attributes['photos']))
-        //     $payload['photos'] = $attributes['photos'];
-
-        // if(isset($attributes['addresses']))
-        //     $payload['addresses'] = $attributes['addresses'];
-
-        // $payload['groups'] = [];
-        // foreach($groups as $group)
-        // {
-        //     $groupAttributes = $this->db->getResourceAttributes($group);
-        //     $grp = array("value" => $group, "displayName" => $groupAttributes['displayName']);
-        //     $payload['groups'][] = $grp;
-        // }
-        // if(isset($attributes['entitlements']))
-        //     $payload['entitlements'] = $attributes['entitlements'];
-        // if(isset($attributes['roles']))
-        //     $payload['roles'] = $attributes['roles'];
-        // if(count($schemas) > 1)
-        //     foreach($schemas as $schema)
-        //     {
-        //         if($schema == "urn:ietf:params:scim:schemas:core:2.0:User")
-        //             continue;
-        //         $payload[$schema] = $attributes[$schema];
-        //     }
-        // $payload['meta'] = array(
-        //     "resourceType" => "User",
-        //     "created" => gmdate("c", $metadata['created']),
-        //     "lastModified" => gmdate("c", $metadata['lastUpdated']),
-        //     "version" => $etag,
-        //     "location" => (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http") . "://$_SERVER[HTTP_HOST]" . str_replace("index.php", "", $_SERVER['SCRIPT_NAME']) . "scim/users/" . $userID
-        // );
-
-        $this->emitScim($payload);
+        $this->emitRequested($this->requireUser($userID));
     }
 
+    /** @param array<mixed> $options */
     public function listUsers(array $options): void
     {
-        $users = $this->findByFilter($this->userProvider, $options);
+        $users = $this->findByFilter($this->userProvider, self::USER_FILTERS, $options);
         $payload = $this->buildListResponse($users, $options);
         $this->emitScim($payload);
     }
 
     public function putUser(string $requestBody, string $userID): void
     {
-        $requestBody = $this->parseUserPayload(json_decode($requestBody, 1), true);
-        if (!$this->userProvider->exists('id', $userID)) {
-            $this->throwError(404, 'Selected user does not exist.');
-        }
-        $user = $this->userProvider->read('id', $userID);
-        if ($this->userProvider->exists('userName', $requestBody['userName'])) {
-            $userCheck = $this->userProvider->read('userName', $requestBody['userName']);
-            if ($userCheck->getId() !== $user->getId()) {
-                $this->throwError(400, 'The username has already been taken by another user.');
-            }
-        }
-        $attributes = [];
-        foreach ($requestBody as $key => $value) {
-            // if ($key == "schemas")
-            //     foreach ($value as $val)
-            //         $this->db->addResourceSchema($userID, $val);
-            if (in_array($key, ['id', 'groups', 'meta', 'schemas'])) {
-                continue;
-            }
-            $attributes[$key] = $value;
-        }
-        try {
+        $attributes = $this->parseUserPayload(json_decode($requestBody, true));
+        $this->changeUser('user.update', $userID, function (User $user) use ($attributes): void {
             $user->fromSCIM($attributes);
-            $user = $this->userProvider->update($user);
-        } catch (Exception $e) {
-            error_log('putUser failed: ' . $e->getMessage());
-            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
-        }
-        $this->writeAudit('user.update', 'User', $user->getId(), $user->getUserName());
-        $payload = $user->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload);
+        });
     }
 
     public function patchUser(string $requestBody, string $userID): void
     {
-        if (!$this->userProvider->exists('id', $userID)) {
-            $this->throwError(404, 'Selected user does not exist.');
-        }
-        $operations = $this->parsePatchPayload(json_decode($requestBody, 1));
-        $user = $this->userProvider->read('id', $userID);
-        try {
-            foreach ($operations as $operation) {
-                $op = strtolower($operation['op'] ?? '');
-                $path = array_key_exists('path', $operation) ? $operation['path'] : null;
-                $value = array_key_exists('value', $operation) ? $operation['value'] : null;
+        $operations = $this->parsePatchPayload(json_decode($requestBody, true));
+        $this->changeUser('user.patch', $userID, function (User $user) use ($operations): void {
+            foreach ($operations as ['op' => $op, 'path' => $path, 'value' => $value]) {
                 switch ($op) {
                     case 'add':
                     case 'replace':
-                        $this->applyUserAddReplace($user, $userID, $op, $path, $value);
+                        $this->applyUserAddReplace($user, $op, $path, $value);
                         break;
                     case 'remove':
                         $this->applyUserRemove($user, $path);
                         break;
                     default:
-                        $this->throwError(400, "Unsupported PATCH operation '" . htmlentities((string) $op, ENT_QUOTES) . "'.");
+                        $this->throwError(400, "Unsupported PATCH operation '" . htmlentities($op, ENT_QUOTES) . "'.");
                 }
             }
-            $user = $this->userProvider->update($user);
-        } catch (Exception $e) {
-            error_log('patchUser failed: ' . $e->getMessage());
-            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
-        }
-        $this->writeAudit('user.patch', 'User', $user->getId(), $user->getUserName());
-        $payload = $user->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload);
+        });
     }
 
-    public function deleteUser(string $userID): void
+    // Reads the user, lets $change alter it and writes it back, all under one
+    // lock: a change another request makes in between would otherwise be lost.
+    /** @param callable(User): void $change */
+    private function changeUser(string $action, string $userID, callable $change): void
+    {
+        $user = $this->convertExceptions($action, fn(): User => Lock::exclusive(function () use ($userID, $change): User {
+            $user = $this->requireUser($userID);
+            $this->assertUnchanged($user);
+            $change($user);
+            return $this->userProvider->update($user);
+        }));
+        // Another password ends the user's sessions, except for the one the
+        // change came from.
+        if ($user->getId() === $this->sessionAuth->getLoggedInUser()?->getId()) {
+            $this->sessionAuth->renew();
+        }
+        $this->writeAudit($action, 'User', $user->getId(), $user->getUserName());
+        $this->emitEntity($user);
+    }
+
+    // Checks that the user exists before reading it, so that an unknown id is a
+    // 404 with a message of its own.
+    private function requireUser(string $userID): User
     {
         if (!$this->userProvider->exists('id', $userID)) {
             $this->throwError(404, 'Selected user does not exist.');
         }
-        // Capture the username before deletion so the audit entry is meaningful.
-        $userName = null;
-        if ($this->auditLog->isEnabled()) {
-            try {
-                $userName = $this->userProvider->read('id', $userID)->getUserName();
-            } catch (Exception $e) {
-                // Best effort — proceed with the delete regardless.
-            }
-        }
-        $this->userProvider->delete($userID);
-        $this->writeAudit('user.delete', 'User', $userID, $userName);
+        return $this->userProvider->read('id', $userID);
+    }
+
+    public function deleteUser(string $userID): void
+    {
+        $user = $this->convertExceptions('user.delete', fn(): User => Lock::exclusive(function () use ($userID): User {
+            $user = $this->requireUser($userID);
+            $this->assertUnchanged($user);
+            $this->userProvider->delete($userID);
+            return $user;
+        }));
+        $this->writeAudit('user.delete', 'User', $userID, $user->getUserName());
         header('Content-Type: application/scim+json', true, 204);
     }
 
-    private function parseUserPayload(mixed $payload, bool $userCheck = false): array
+    // Checks the shape of a POST or PUT body and returns what fromSCIM() may
+    // see of it. An attribute sent as null counts as left out (RFC 7643 §2.5).
+    /** @return array<string, mixed> */
+    private function parseUserPayload(mixed $payload): array
     {
-        if (!$payload) {
-            $this->throwError(400, 'Incorrect request was sent to the SCIM server.');
-        }
-        if ($userCheck === false) {
-            if (array_key_exists('userName', $payload) && $this->userProvider->exists('userName', $payload['userName'])) {
-                $this->throwError(409, 'User with username ' . $payload['userName'] . ' already exists.');
-            }
-        }
-        if (empty($payload['schemas']) || !is_array($payload['schemas'])) {
-            $this->throwError(400, 'No schema was found in the request for user creation process.');
-        }
-        if (!in_array('urn:ietf:params:scim:schemas:core:2.0:User', $payload['schemas'])) {
-            $this->throwError(400, 'Incorrect schema was sent in the request for user creation process.');
-        }
-        $schemas = $payload['schemas'];
-        foreach ($schemas as $schema) {
-            if ($schema === 'urn:ietf:params:scim:schemas:core:2.0:User') {
+        $payload = $this->requireObject($payload);
+        foreach ($this->requireSchema($payload, User::SCHEMA) as $schema) {
+            if ($schema === User::SCHEMA) {
                 continue;
+            }
+            // Only extensions this library knows. A declared schema also names a
+            // member of the body, so accepting any string here would let a
+            // client declare its way to an arbitrary attribute.
+            if (!in_array($schema, [User::CUSTOM_SCHEMA, User::ENTERPRISE_SCHEMA], true)) {
+                $this->throwError(400, 'The request declares a schema that is not supported.');
             }
             // An empty object is a body — it is how a client clears an extension
             // (e.g. dropping every custom attribute on a PUT). Only a missing,
             // null or empty-string body is malformed.
-            if (!array_key_exists($schema, $payload) || $payload[$schema] === null || $payload[$schema] === '') {
-                $this->throwError(400, "The schema '" . htmlentities($schema, ENT_QUOTES) . "' was defined in the request, but it did not have a body set.");
+            if (($payload[$schema] ?? '') === '') {
+                $this->throwError(400, "The schema '" . $schema . "' was defined in the request, but it did not have a body set.");
             }
         }
-        if (!array_key_exists('userName', $payload) || $payload['userName'] == '') {
+        foreach (array_keys($payload) as $name) {
+            if (!in_array($name, ['schemas', 'id', 'meta', 'userName', 'name', 'active', User::CUSTOM_SCHEMA, User::ENTERPRISE_SCHEMA, ...self::USER_STRINGS, ...self::USER_LISTS], true)) {
+                $this->throwError(400, "The '" . htmlentities((string) $name, ENT_QUOTES) . "' field must not be present in the request.");
+            }
+        }
+        $payload = array_filter($payload, fn(mixed $value): bool => $value !== null);
+        if (($payload['userName'] ?? '') === '') {
             $this->throwError(400, "The 'userName' field was not present in the request.");
         }
-        if (!is_string($payload['userName'])) {
-            $this->throwError(400, "The 'userName' field sent in the request must be a string.");
+        foreach (['userName', ...self::USER_STRINGS] as $name) {
+            if (array_key_exists($name, $payload) && !is_string($payload[$name])) {
+                $this->throwError(400, "The '" . $name . "' field sent in the request must be a string.");
+            }
         }
-        if (array_key_exists('name', $payload) && $payload['name'] != '') {
-            if (!is_array($payload['name'])) {
-                $this->throwError(400, "The 'name' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['name'] as $key => $value) {
-                    if (!in_array($key, ['formatted', 'familyName', 'givenName', 'middleName', 'honorificPrefix', 'honorificSuffix'])) {
-                        $this->throwError(400, "An unexpected field, '" . htmlentities($key, ENT_QUOTES) . "', was found under the 'name' field in the request.");
-                    } elseif (!is_string($value)) {
-                        $this->throwError(400, "The field '" . htmlentities($key, ENT_QUOTES) . "' contains a value that is not string.");
-                    }
+        // Some clients send "" for a complex attribute they have nothing for.
+        foreach (['name', 'active', ...self::USER_LISTS] as $name) {
+            if (($payload[$name] ?? null) === '') {
+                unset($payload[$name]);
+            }
+        }
+        if (array_key_exists('name', $payload)) {
+            $payload['name'] = $this->parseName($payload['name']);
+        }
+        // Do NOT force a value when 'active' was left out: on create the entity
+        // defaults to active=true, and a PUT keeps the current value.
+        if (array_key_exists('active', $payload) && !in_array($payload['active'], [true, false, 0, 1], true)) {
+            $this->throwError(400, "The 'active' field was sent incorrectly in the request.");
+        }
+        foreach (self::USER_LISTS as $name) {
+            $list = $payload[$name] ?? [];
+            if (!is_array($list) || !array_is_list($list)) {
+                $this->throwError(400, "The '" . $name . "' field was sent incorrectly in the request.");
+            }
+            foreach ($list as $entry) {
+                if (!is_array($entry)) {
+                    $this->throwError(400, "The '" . $name . "' field was sent incorrectly in the request.");
                 }
-            }
-        }
-        if (array_key_exists('displayName', $payload) && $payload['displayName'] != '') {
-            if (!is_string($payload['displayName'])) {
-                $this->throwError(400, "The 'displayName' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('nickName', $payload) && $payload['nickName'] != '') {
-            if (!is_string($payload['nickName'])) {
-                $this->throwError(400, "The 'nickName' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('profileUrl', $payload) && $payload['profileUrl'] != '') {
-            if (!is_string($payload['profileUrl'])) {
-                $this->throwError(400, "The 'profileUrl' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('title', $payload) && $payload['title'] != '') {
-            if (!is_string($payload['title'])) {
-                $this->throwError(400, "The 'title' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('userType', $payload) && $payload['userType'] != '') {
-            if (!is_string($payload['userType'])) {
-                $this->throwError(400, "The 'userType' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('preferredLanguage', $payload) && $payload['preferredLanguage'] != '') {
-            if (!is_string($payload['preferredLanguage'])) {
-                $this->throwError(400, "The 'preferredLanguage' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('locale', $payload) && $payload['locale'] != '') {
-            if (!is_string($payload['locale'])) {
-                $this->throwError(400, "The 'locale' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('timezone', $payload) && $payload['timezone'] != '') {
-            if (!is_string($payload['timezone'])) {
-                $this->throwError(400, "The 'timezone' field was sent incorrectly in the request.");
-            }
-        }
-        if (array_key_exists('active', $payload) && $payload['active'] !== '') {
-            if (!is_bool($payload['active']) && !is_integer($payload['active'])) {
-                $this->throwError(400, "The 'active' field was sent incorrectly in the request.");
-            }
-            // Normalize an explicit value to a real bool.
-            $payload['active'] = ($payload['active'] === true || $payload['active'] === 1);
-        } else {
-            // 'active' was omitted (or empty). Do NOT force a value: on create
-            // the User entity defaults to active=true, and on a PUT replace the
-            // existing value is preserved (fromSCIM only assigns 'active' when
-            // present). This removes the footgun where a PUT that omitted
-            // 'active' silently deactivated the user.
-            unset($payload['active']);
-        }
-        if (array_key_exists('emails', $payload) && $payload['emails'] != '') {
-            if (!is_array($payload['emails'])) {
-                $this->throwError(400, "The 'emails' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['emails'] as $emails) {
-                    if (!is_array($emails)) {
-                        $this->throwError(400, "The 'emails' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('phoneNumbers', $payload) && $payload['phoneNumbers'] != '') {
-            if (!is_array($payload['phoneNumbers'])) {
-                $this->throwError(400, "The 'phoneNumbers' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['phoneNumbers'] as $phoneNumbers) {
-                    if (!is_array($phoneNumbers)) {
-                        $this->throwError(400, "The 'phoneNumbers' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('ims', $payload) && $payload['ims'] != '') {
-            if (!is_array($payload['ims'])) {
-                $this->throwError(400, "The 'ims' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['ims'] as $ims) {
-                    if (!is_array($ims)) {
-                        $this->throwError(400, "The 'ims' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('photos', $payload) && $payload['photos'] != '') {
-            if (!is_array($payload['photos'])) {
-                $this->throwError(400, "The 'photos' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['photos'] as $photos) {
-                    if (!is_array($photos)) {
-                        $this->throwError(400, "The 'photos' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('addresses', $payload) && $payload['addresses'] != '') {
-            if (!is_array($payload['addresses'])) {
-                $this->throwError(400, "The 'addresses' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['addresses'] as $addresses) {
-                    if (!is_array($addresses)) {
-                        $this->throwError(400, "The 'addresses' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('entitlements', $payload) && $payload['entitlements'] != '') {
-            if (!is_array($payload['entitlements'])) {
-                $this->throwError(400, "The 'entitlements' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['entitlements'] as $entitlements) {
-                    if (!is_array($entitlements)) {
-                        $this->throwError(400, "The 'entitlements' field was sent incorrectly in the request.");
-                    }
-                }
-            }
-        }
-        if (array_key_exists('roles', $payload) && $payload['roles'] != '') {
-            if (!is_array($payload['roles'])) {
-                $this->throwError(400, "The 'roles' field was sent incorrectly in the request.");
-            } else {
-                foreach ($payload['roles'] as $roles) {
-                    if (!is_array($roles)) {
-                        $this->throwError(400, "The 'roles' field was sent incorrectly in the request.");
-                    }
+                if ($name === 'emails' && !is_string($entry['value'] ?? null)) {
+                    $this->throwError(400, "Every entry of the 'emails' field needs a 'value' that is a string.");
                 }
             }
         }
         // Host-defined attributes travel in the CUSTOM_SCHEMA extension object.
         // It is accepted whether or not the client also declared the URN in
         // 'schemas' — the entity validates the individual names and values.
-        if (array_key_exists(User::CUSTOM_SCHEMA, $payload)) {
-            $extension = $payload[User::CUSTOM_SCHEMA];
-            if (!is_array($extension) || (count($extension) > 0 && array_is_list($extension))) {
-                $this->throwError(400, "The '" . htmlentities(User::CUSTOM_SCHEMA, ENT_QUOTES) . "' extension must be an object of attribute name/value pairs.");
-            }
+        $extension = $payload[User::CUSTOM_SCHEMA] ?? [];
+        if (!is_array($extension) || (count($extension) > 0 && array_is_list($extension))) {
+            $this->throwError(400, "The '" . User::CUSTOM_SCHEMA . "' extension must be an object of attribute name/value pairs.");
         }
-        foreach ($payload as $key => $value) {
-            if (!in_array($key, ['schemas', 'id', 'externalId', 'meta', 'userName', 'name', 'displayName', 'nickName', 'profileUrl', 'title', 'userType', 'preferredLanguage', 'locale', 'timezone', 'active', 'password', 'emails', 'phoneNumbers', 'ims', 'photos', 'addresses', 'groups', 'entitlements', 'roles', 'x509Certificates', User::CUSTOM_SCHEMA]) && !in_array($key, $schemas)) {
-                $this->throwError(400, "The '" . htmlentities($key, ENT_QUOTES) . "' field must not be present in the request.");
-            }
-        }
-        // if ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User'] != "")
-        //     if ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['employeeNumber'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['employeeNumber']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['employeeNumber']))
-        //         exit($this->throwError(400, "The 'employeeNumber' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['costCenter'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['costCenter']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['costCenter']))
-        //         exit($this->throwError(400, "The 'costCenter' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['organization'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['organization']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['organization']))
-        //         exit($this->throwError(400, "The 'organization' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['division'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['division']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['division']))
-        //         exit($this->throwError(400, "The 'division' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['department'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['department']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['department']))
-        //         exit($this->throwError(400, "The 'department' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['manager']['managerId'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['manager']['managerId']) && !is_numeric($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['manager']['managerId']))
-        //         exit($this->throwError(400, "The 'manager.managerId' field contains an invalid value in the request."));
-        //     elseif ($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['manager']['displayName'] != "" && !is_string($payload['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User']['manager']['displayName']))
-        //         exit($this->throwError(400, "The 'manager.displayName' field contains an invalid value in the request."));
         return $payload;
+    }
+
+    /** @return array<string, string> */
+    private function parseName(mixed $name): array
+    {
+        if (!is_array($name)) {
+            $this->throwError(400, "The 'name' field was sent incorrectly in the request.");
+        }
+        $parts = [];
+        foreach ($name as $key => $value) {
+            if ($value === null) {
+                continue;
+            }
+            if (!in_array($key, ['formatted', 'familyName', 'givenName', 'middleName', 'honorificPrefix', 'honorificSuffix'], true)) {
+                $this->throwError(400, "An unexpected field, '" . htmlentities((string) $key, ENT_QUOTES) . "', was found under the 'name' field in the request.");
+            }
+            if (!is_string($value)) {
+                $this->throwError(400, "The field '" . $key . "' contains a value that is not string.");
+            }
+            $parts[$key] = $value;
+        }
+        return $parts;
+    }
+
+    // A SCIM request body is a JSON object. json_decode() returns null for
+    // malformed JSON and a scalar for a body that is just a number or a string.
+    /** @return array<string, mixed> */
+    private function requireObject(mixed $payload): array
+    {
+        if (!is_array($payload) || $payload === [] || array_is_list($payload)) {
+            $this->throwError(400, 'Incorrect request was sent to the SCIM server.');
+        }
+        /** @var array<string, mixed> $payload */
+        return $payload;
+    }
+
+    // Returns the schemas the body declares, $required among them.
+    /**
+     * @param array<string, mixed> $payload
+     * @return list<string>
+     */
+    private function requireSchema(array $payload, string $required): array
+    {
+        $schemas = $payload['schemas'] ?? null;
+        if (!is_array($schemas) || !in_array($required, $schemas, true) || array_filter($schemas, is_string(...)) !== $schemas) {
+            $this->throwError(400, "The 'schemas' field of the request must be a list that contains '" . $required . "'.");
+        }
+        return array_values(array_filter($schemas, is_string(...)));
     }
 
     public function createGroup(string $requestBody): void
     {
-        $requestBody = $this->parseGroupPayload(json_decode($requestBody, 1));
-        $group = new Group();
-        $attributes = [];
-        foreach ($requestBody as $key => $value) {
-            // if ($key == "schemas")
-            //     foreach ($value as $val)
-            //         $this->db->addResourceSchema($groupID, $val);
-            if (in_array($key, ['id', 'meta', 'schemas'])) {
-                continue;
-            }
-            // if ($key == "members")
-            //     foreach ($value as $member)
-            //         $this->db->addGroupMember($groupID, $member['value']);
-            $attributes[$key] = $value;
-        }
-        try {
-            // fromSCIM runs the entity setters, which validate and throw
-            // EXCEPTION_* codes (an empty member id, for instance); create()
-            // throws on a display name that was taken between parseGroupPayload's
-            // check and this write. Keep both inside the try so they become clean
-            // 4xx responses instead of an uncaught 500.
+        $attributes = $this->parseGroupPayload(json_decode($requestBody, true));
+        // Locked from the look at the members on, so none of them is deleted
+        // before the group is stored.
+        $group = $this->convertExceptions('group.create', fn(): Group => Lock::exclusive(function () use ($attributes): Group {
+            $group = new Group();
             $group->fromSCIM($attributes);
-            $group = $this->groupProvider->create($group);
-        } catch (Exception $e) {
-            error_log('createGroup failed: ' . $e->getMessage());
-            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
-        }
+            return $this->groupProvider->create($group);
+        }));
         $this->writeAudit('group.create', 'Group', $group->getId(), $group->getDisplayName());
-        $payload = $group->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload, 201);
+        $this->emitEntity($group, 201);
     }
 
-
-    public function getGroup(string $groupID, string $isIncluded = ''): void
+    public function getGroup(string $groupID): void
     {
-        if (!$this->groupProvider->exists('id', $groupID)) {
-            $this->throwError(404, 'This group does not exist.');
-        }
-        $group = $this->groupProvider->read('id', $groupID);
-        $payload = $group->toSCIM(true);
-        header('Etag: ' . $payload['meta']['version']);
-        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $payload['etagLastModified']) . ' GMT');
-        unset($payload['etagLastModified']);
-        $this->emitScim($payload);
-
-        // if (!$this->db->groupExists($groupID, "2.0"))
-        //     exit($this->throwError(404, "This group does not exist."));
-        // $attributes = $this->db->getResourceAttributes($groupID);
-        // $metadata = $this->db->getMetadata($groupID);
-        // $schemas = $this->db->getResourceSchemas($groupID);
-        // $members = $this->db->getGroupMembers($groupID);
-        // $etag = md5(json_encode($attributes) . json_encode($schemas) . json_encode($metadata) . json_encode($members));
-        // if ($isIncluded == '') {
-        //     header("Etag: " . $etag);
-        //     header("Last-Modified: " . gmdate("D, d M Y H:i:s", $metadata['lastUpdated']) . " GMT");
-        // }
-        // $payload = [];
-        // $payload['schemas'] = $schemas;
-        // $payload['id'] = $groupID;
-        // $payload['displayName'] = $attributes['displayName'];
-        // $payload['members'] = [];
-        // foreach ($members as $member) {
-        //     $userAttributes = $this->db->getResourceAttributes($member);
-        //     $user = array('value' => $member, 'display' => $userAttributes['userName']);
-        //     $payload['members'][] = $user;
-        // }
-        // if (count($schemas) > 1)
-        //     foreach ($schemas as $schema) {
-        //         if ($schema == "urn:ietf:params:scim:schemas:core:2.0:Group")
-        //             continue;
-        //         $payload[$schema] = $attributes[$schema];
-        //     }
-        // $payload['meta'] = array(
-        //     "resourceType" => "Group",
-        //     "created" => gmdate("c", $metadata['created']),
-        //     "lastModified" => gmdate("c", $metadata['lastUpdated']),
-        //     "version" => $etag,
-        //     "location" => (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http") . "://$_SERVER[HTTP_HOST]" . str_replace("index.php", "", $_SERVER['SCRIPT_NAME']) . "scim/groups/" . $groupID
-        // );
-        // if ($isIncluded == '')
-        //     header("Content-Type: application/scim+json", true, 200);
-        // if ($isIncluded != '')
-        //     return preg_replace('/[\x00-\x1F\x7F]/u', '', json_encode($payload, JSON_UNESCAPED_SLASHES));
-        // else
-        //     echo preg_replace('/[\x00-\x1F\x7F]/u', '', json_encode($payload, JSON_UNESCAPED_SLASHES));
+        $this->emitRequested($this->requireGroup($groupID));
     }
 
+    /** @param array<mixed> $options */
     public function listGroups(array $options): void
     {
-        $groups = $this->findByFilter($this->groupProvider, $options);
+        $groups = $this->findByFilter($this->groupProvider, self::GROUP_FILTERS, $options);
         $payload = $this->buildListResponse($groups, $options);
         $this->emitScim($payload);
     }
 
     public function patchGroup(string $requestBody, string $groupID): void
     {
-        if (!$this->groupProvider->exists('id', $groupID)) {
-            $this->throwError(404, 'This group does not exist.');
-        }
-        $operations = $this->parsePatchPayload(json_decode($requestBody, 1));
-        $group = $this->groupProvider->read('id', $groupID);
-        try {
-            foreach ($operations as $operation) {
-                $op = strtolower($operation['op'] ?? '');
-                $path = array_key_exists('path', $operation) ? $operation['path'] : null;
-                $value = array_key_exists('value', $operation) ? $operation['value'] : null;
-                $this->applyGroupOperation($group, $groupID, $op, $path, $value);
+        $operations = $this->parsePatchPayload(json_decode($requestBody, true));
+        $this->changeGroup('group.patch', $groupID, function (Group $group) use ($operations): void {
+            foreach ($operations as ['op' => $op, 'path' => $path, 'value' => $value]) {
+                $this->applyGroupOperation($group, $op, $path, $value);
             }
-            $group = $this->groupProvider->update($group);
-        } catch (Exception $e) {
-            error_log('patchGroup failed: ' . $e->getMessage());
-            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
-        }
-        $this->writeAudit('group.patch', 'Group', $group->getId(), $group->getDisplayName());
-        $payload = $group->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload);
+        });
     }
 
     public function putGroup(string $requestBody, string $groupID): void
     {
-        $requestBody = $this->parseGroupPayload(json_decode($requestBody, 1), true);
-        // Check existence before reading: read() throws EXCEPTION_ENTRY_NOT_EXIST
-        // for an unknown id, which would surface as a 500 rather than a 404.
-        if (!$this->groupProvider->exists('id', $groupID)) {
-            $this->throwError(404, 'This group does not exist.');
-        }
-        $group = $this->groupProvider->read('id', $groupID);
-        if ($this->groupProvider->exists('displayName', $requestBody['displayName'])) {
-            $groupCheck = $this->groupProvider->read('displayName', $requestBody['displayName']);
-            if ($groupCheck->getId() !== $group->getId()) {
-                $this->throwError(400, 'The displayname has already been taken by another group.');
-            }
-        }
-        $attributes = [];
-        foreach ($requestBody as $key => $value) {
-            // if ($key == "schemas")
-            //     foreach ($value as $val)
-            //         $this->db->addResourceSchema($groupID, $val);
-            if (in_array($key, ['id', 'meta', 'schemas'])) {
-                continue;
-            }
-            // if ($key == "members") {
-            //     $group = $this->groupProvider->read('id', $groupID);
-            //     $group->addMembers($value);
-            // }
-            $attributes[$key] = $value;
-        }
-        try {
+        $attributes = $this->parseGroupPayload(json_decode($requestBody, true));
+        $this->changeGroup('group.update', $groupID, function (Group $group) use ($attributes): void {
             $group->fromSCIM($attributes);
-            $group = $this->groupProvider->update($group);
-        } catch (Exception $e) {
-            error_log('putGroup failed: ' . $e->getMessage());
-            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
+        });
+    }
+
+    // Like changeUser().
+    /** @param callable(Group): void $change */
+    private function changeGroup(string $action, string $groupID, callable $change): void
+    {
+        $group = $this->convertExceptions($action, fn(): Group => Lock::exclusive(function () use ($groupID, $change): Group {
+            $group = $this->requireGroup($groupID);
+            $this->assertUnchanged($group);
+            $change($group);
+            return $this->groupProvider->update($group);
+        }));
+        $this->writeAudit($action, 'Group', $group->getId(), $group->getDisplayName());
+        $this->emitEntity($group);
+    }
+
+    private function requireGroup(string $groupID): Group
+    {
+        if (!$this->groupProvider->exists('id', $groupID)) {
+            $this->throwError(404, 'Selected group does not exist.');
         }
-        $this->writeAudit('group.update', 'Group', $group->getId(), $group->getDisplayName());
-        $payload = $group->toSCIM();
-        unset($payload['_modified']);
-        $this->emitScim($payload);
+        return $this->groupProvider->read('id', $groupID);
     }
 
     public function deleteGroup(string $groupID): void
     {
-        if (!$this->groupProvider->exists('id', $groupID)) {
-            $this->throwError(404, 'Group selected does not exist.');
-        }
-        $group = $this->groupProvider->read('id', $groupID);
-        if ($group->getDisplayName() === 'Administrators') {
-            $this->throwError(403, 'Forbidden');
-        }
-        $this->groupProvider->delete($groupID);
+        $group = $this->convertExceptions('group.delete', fn(): Group => Lock::exclusive(function () use ($groupID): Group {
+            $group = $this->requireGroup($groupID);
+            $this->assertUnchanged($group);
+            $this->groupProvider->delete($groupID);
+            return $group;
+        }));
         $this->writeAudit('group.delete', 'Group', $groupID, $group->getDisplayName());
         header('Content-Type: application/scim+json', true, 204);
     }
 
-    private function parseGroupPayload(mixed $payload, bool $groupCheck = false): array
+    /** @return array<string, mixed> */
+    private function parseGroupPayload(mixed $payload): array
     {
-        if (!$payload) {
-            $this->throwError(400, 'Incorrect request was sent to the SCIM server.');
-        }
-        if ($groupCheck === false) {
-            if (array_key_exists('displayName', $payload) && $this->groupProvider->exists('displayName', $payload['displayName'])) {
-                $this->throwError(409, 'Group with displayname ' . $payload['displayName'] . ' already exists.');
-            }
-        }
-        if (empty($payload['schemas']) || !is_array($payload['schemas']) || !in_array('urn:ietf:params:scim:schemas:core:2.0:Group', $payload['schemas'])) {
-            $this->throwError(400, 'Incorrect schema was provided in the request.');
-        }
-        if (empty($payload['displayName'])) {
+        $payload = $this->requireObject($payload);
+        $this->requireSchema($payload, Group::SCHEMA);
+        if (!is_string($payload['displayName'] ?? null) || trim($payload['displayName']) === '') {
             $this->throwError(400, 'No displayName was provided in the request.');
         }
-        return $payload;
+        // Refused rather than read as "no members", which would empty the group.
+        $members = $payload['members'] ?? [];
+        if (!is_array($members) || !array_is_list($members)) {
+            $this->throwError(400, "The 'members' field was sent incorrectly in the request.");
+        }
+        return array_filter($payload, fn(mixed $value): bool => $value !== null);
     }
 
     public function showServiceProviderConfig(): void
@@ -842,7 +574,7 @@ class SCIM
             $payload['authenticationSchemes'][] = ['name' => 'OAuth Bearer Token', 'description' => 'Authentication scheme using the OAuth Bearer Token standard', 'type' => 'oauthbearertoken'];
         }
         $payload['authenticationSchemes'][] = ['name' => 'HTTP Basic', 'description' => 'Authentication Scheme using the Http Basic Standard', 'type' => 'httpbasic'];
-        $payload['meta'] = ['resourceType' => 'ServiceProviderConfig', 'location' => $this->baseUrl() . 'scim/ServiceProviderConfig'];
+        $payload['meta'] = ['resourceType' => 'ServiceProviderConfig', 'location' => Utils::getBaseUrl() . 'scim/ServiceProviderConfig'];
         $this->emitScim($payload);
     }
 
@@ -854,11 +586,7 @@ class SCIM
         if (!$this->loggedInUser) {
             $this->throwError(404, 'No authenticated user is associated with this request.');
         }
-        $payload = $this->loggedInUser->toSCIM(true);
-        header('Etag: ' . $payload['meta']['version']);
-        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $payload['etagLastModified']) . ' GMT');
-        unset($payload['etagLastModified']);
-        $this->emitScim($payload);
+        $this->emitRequested($this->loggedInUser);
     }
 
     // Discovery: the resource types this provider exposes (RFC 7644 §4).
@@ -873,7 +601,7 @@ class SCIM
                 'description' => 'User Account',
                 'schema' => User::SCHEMA,
                 'schemaExtensions' => [['schema' => User::CUSTOM_SCHEMA, 'required' => false]],
-                'meta' => ['resourceType' => 'ResourceType', 'location' => $this->baseUrl() . 'scim/ResourceTypes/User'],
+                'meta' => ['resourceType' => 'ResourceType', 'location' => Utils::getBaseUrl() . 'scim/ResourceTypes/User'],
             ],
             'Group' => [
                 'schemas' => ['urn:ietf:params:scim:schemas:core:2.0:ResourceType'],
@@ -882,7 +610,7 @@ class SCIM
                 'endpoint' => '/scim/groups',
                 'description' => 'Group',
                 'schema' => Group::SCHEMA,
-                'meta' => ['resourceType' => 'ResourceType', 'location' => $this->baseUrl() . 'scim/ResourceTypes/Group'],
+                'meta' => ['resourceType' => 'ResourceType', 'location' => Utils::getBaseUrl() . 'scim/ResourceTypes/Group'],
             ],
         ];
         if ($id !== null) {
@@ -921,7 +649,7 @@ class SCIM
                     ]]),
                     $this->attributeDef('password', 'string', ['mutability' => 'writeOnly', 'returned' => 'never']),
                 ],
-                'meta' => ['resourceType' => 'Schema', 'location' => $this->baseUrl() . 'scim/Schemas/' . User::SCHEMA],
+                'meta' => ['resourceType' => 'Schema', 'location' => Utils::getBaseUrl() . 'scim/Schemas/' . User::SCHEMA],
             ],
             User::CUSTOM_SCHEMA => [
                 'schemas' => ['urn:ietf:params:scim:schemas:core:2.0:Schema'],
@@ -933,7 +661,7 @@ class SCIM
                 // list a client could rely on.
                 'description' => 'Host-defined attributes stored on a user. Attribute names are chosen by the deployment; each value is a string, number, boolean, null, or a flat list of those.',
                 'attributes' => [],
-                'meta' => ['resourceType' => 'Schema', 'location' => $this->baseUrl() . 'scim/Schemas/' . User::CUSTOM_SCHEMA],
+                'meta' => ['resourceType' => 'Schema', 'location' => Utils::getBaseUrl() . 'scim/Schemas/' . User::CUSTOM_SCHEMA],
             ],
             Group::SCHEMA => [
                 'schemas' => ['urn:ietf:params:scim:schemas:core:2.0:Schema'],
@@ -948,7 +676,7 @@ class SCIM
                         $this->attributeDef('$ref', 'reference'),
                     ]]),
                 ],
-                'meta' => ['resourceType' => 'Schema', 'location' => $this->baseUrl() . 'scim/Schemas/' . Group::SCHEMA],
+                'meta' => ['resourceType' => 'Schema', 'location' => Utils::getBaseUrl() . 'scim/Schemas/' . Group::SCHEMA],
             ],
         ];
         if ($id !== null) {
@@ -962,6 +690,10 @@ class SCIM
     }
 
     // Builds a single SCIM attribute definition with sensible defaults.
+    /**
+     * @param array<string, mixed> $overrides
+     * @return array<string, mixed>
+     */
     private function attributeDef(string $name, string $type, array $overrides = []): array
     {
         return array_merge([
@@ -978,6 +710,10 @@ class SCIM
 
     // Wraps a set of resources in a SCIM ListResponse (used by discovery
     // endpoints, which are not paginated).
+    /**
+     * @param list<array<string, mixed>> $resources
+     * @return array<string, mixed>
+     */
     private function listResponse(array $resources): array
     {
         return [
@@ -989,72 +725,123 @@ class SCIM
         ];
     }
 
-    // The absolute base URL of this SCIM deployment, derived from the request
-    // (mirrors the location logic in User/Group::toSCIM).
-    private function baseUrl(): string
-    {
-        $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-        $script = $_SERVER['SCRIPT_NAME'] ?? '';
-        return (Utils::isHttps() ? 'https' : 'http') . '://' . $host . str_replace('index.php', '', $script);
-    }
-
     // Emits a SCIM JSON body with the RFC 7644 `application/scim+json` content
-    // type, stripping control characters (the project-wide output idiom).
+    // type.
+    /** @param array<string, mixed> $payload */
     private function emitScim(array $payload, int $status = 200): void
     {
+        $body = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
         header('Content-Type: application/scim+json', true, $status);
-        echo preg_replace('/[\x00-\x1F\x7F]/u', '', json_encode($payload, JSON_UNESCAPED_SLASHES));
+        echo $body;
+    }
+
+    // Emits a user or group with its version, which the client can send back to
+    // avoid reading it again or overwriting somebody else's change.
+    private function emitEntity(User|Group $entity, int $status = 200): void
+    {
+        $payload = $entity->toSCIM();
+        header('ETag: ' . $entity->getVersion());
+        header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $entity->getModified()) . ' GMT');
+        if ($status === 201) {
+            header('Location: ' . $entity->getLocation());
+        }
+        $this->emitScim($payload, $status);
+    }
+
+    // The answer to a GET: just a 304 when the client has this version already.
+    private function emitRequested(User|Group $entity): void
+    {
+        $known = Utils::getServerVariable('HTTP_IF_NONE_MATCH');
+        if ($known !== '' && self::matchesVersion($known, $entity)) {
+            header('ETag: ' . $entity->getVersion(), true, 304);
+            return;
+        }
+        $this->emitEntity($entity);
+    }
+
+    // Refuses a change that was made for another version (RFC 7644 §3.14). Has
+    // to run under the lock that also covers the write.
+    private function assertUnchanged(User|Group $entity): void
+    {
+        $expected = Utils::getServerVariable('HTTP_IF_MATCH');
+        if ($expected !== '' && !self::matchesVersion($expected, $entity)) {
+            $this->throwError(412, 'The resource has changed since it was read.');
+        }
+    }
+
+    // Whether a list of entity tags, or '*', covers the entity. The tags are
+    // compared without the 'W/' that marks them as weak.
+    private static function matchesVersion(string $tags, User|Group $entity): bool
+    {
+        $version = substr($entity->getVersion(), strlen('W/'));
+        foreach (explode(',', $tags) as $tag) {
+            $tag = trim($tag);
+            if ($tag === '*' || preg_replace('/^W\//', '', $tag) === $version) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Runs an optional `attribute eq "value"` filter against a provider, or
-    // returns all entries when no filter is supplied.
-    /** @param UserProviderInterface|GroupProviderInterface $provider */
-    private function findByFilter($provider, array $options): array
+    // returns all entries when no filter is supplied. $filters maps the
+    // attributes the client may name to the ones they are stored under.
+    /**
+     * @param array<string, string> $filters
+     * @param array<mixed> $options
+     * @return list<User>|list<Group>
+     */
+    private function findByFilter(UserProviderInterface|GroupProviderInterface $provider, array $filters, array $options): array
     {
-        if (array_key_exists('filter', $options) && $options['filter'] !== '') {
-            if (!str_contains($options['filter'], ' eq ')) {
-                $this->throwError(400, "Only the 'attribute eq \"value\"' filter is supported.");
-            }
-            list($attribute, $value) = explode(' eq ', $options['filter'], 2);
-            $attribute = trim($attribute);
-            $value = trim($value);
-            if (str_starts_with($value, '"')) {
-                $value = substr($value, 1);
-            }
-            if (str_ends_with($value, '"')) {
-                $value = substr($value, 0, -1);
-            }
-            return $provider->find($attribute, $value);
+        $filter = $options['filter'] ?? '';
+        if ($filter === '') {
+            return $provider->readAll();
         }
-        return $provider->readAll();
+        if (!is_string($filter) || !preg_match('/^\s*(\S+)\s+eq\s+(\S.*?)\s*$/is', $filter, $matches)) {
+            $this->throwError(400, "Only the 'attribute eq \"value\"' filter is supported.");
+        }
+        $attribute = $filters[strtolower($matches[1])] ?? null;
+        if ($attribute === null) {
+            $this->throwError(400, 'Filtering by that attribute is not supported.');
+        }
+        // A comparison value is a JSON literal (RFC 7644 §3.4.2.2). A single
+        // bare word is accepted as well; anything longer is an expression this
+        // filter does not support.
+        $value = str_starts_with($matches[2], '"') ? json_decode($matches[2]) : $matches[2];
+        if (!is_string($value) || (!str_starts_with($matches[2], '"') && preg_match('/[\s"]/', $value))) {
+            $this->throwError(400, 'The filter value is not a valid string.');
+        }
+        if ($attribute === 'active') {
+            $active = $this->convertExceptions('filter', fn(): bool => Sanitizer::requireBoolean($value));
+            return array_values(array_filter($provider->readAll(), fn($entry): bool => $entry instanceof User && $entry->isActive() === $active));
+        }
+        return $provider->find($attribute, $value);
     }
 
     // Builds a SCIM ListResponse, applying 1-based `startIndex` and `count`
     // pagination from the query options. `totalResults` always reflects the
-    // full (filtered) result count before pagination.
+    // full (filtered) result count before pagination. A filtered list returns at
+    // most MAX_FILTER_RESULTS at a time, as ServiceProviderConfig announces; the
+    // client fetches the rest with startIndex.
+    /**
+     * @param list<User>|list<Group> $entries
+     * @param array<mixed> $options
+     * @return array<string, mixed>
+     */
     private function buildListResponse(array $entries, array $options): array
     {
         $total = count($entries);
         $startIndex = 1;
-        if (array_key_exists('startIndex', $options) && is_numeric($options['startIndex']) && (int) $options['startIndex'] > 0) {
-            $startIndex = (int) $options['startIndex'];
+        if (is_numeric($options['startIndex'] ?? null)) {
+            $startIndex = max(1, (int) $options['startIndex']);
         }
-        $offset = $startIndex - 1;
-        if ($offset > 0) {
-            $entries = array_slice($entries, $offset);
-        }
-        if (array_key_exists('count', $options) && is_numeric($options['count'])) {
-            $count = (int) $options['count'];
-            if ($count < 0) {
-                $count = 0;
-            }
-            $entries = array_slice($entries, 0, $count);
+        $count = is_numeric($options['count'] ?? null) ? max(0, (int) $options['count']) : null;
+        if (($options['filter'] ?? '') !== '') {
+            $count = min($count ?? self::MAX_FILTER_RESULTS, self::MAX_FILTER_RESULTS);
         }
         $resources = [];
-        foreach ($entries as $entry) {
-            $result = $entry->toSCIM();
-            unset($result['_modified']);
-            $resources[] = $result;
+        foreach (array_slice($entries, $startIndex - 1, $count) as $entry) {
+            $resources[] = $entry->toSCIM();
         }
         return [
             'schemas' => ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
@@ -1065,41 +852,82 @@ class SCIM
         ];
     }
 
-    // Validates a SCIM PatchOp body and returns its Operations list.
+    // Validates a SCIM PatchOp body and returns its operations, each with a
+    // lower-case 'op', a 'path' ('' for none) and a 'value'.
+    /** @return list<array{op: string, path: string, value: mixed}> */
     private function parsePatchPayload(mixed $payload): array
     {
-        if (!$payload || !is_array($payload)) {
-            $this->throwError(400, 'Incorrect request was sent to the SCIM server.');
-        }
-        if (empty($payload['schemas']) || !is_array($payload['schemas']) || !in_array('urn:ietf:params:scim:api:messages:2.0:PatchOp', $payload['schemas'])) {
-            $this->throwError(400, 'The PATCH request must use the PatchOp schema.');
-        }
-        if (!array_key_exists('Operations', $payload) || !is_array($payload['Operations']) || count($payload['Operations']) === 0) {
+        $payload = $this->requireObject($payload);
+        $this->requireSchema($payload, 'urn:ietf:params:scim:api:messages:2.0:PatchOp');
+        $operations = $payload['Operations'] ?? null;
+        if (!is_array($operations) || $operations === []) {
             $this->throwError(400, 'The PATCH request did not contain any Operations.');
         }
-        foreach ($payload['Operations'] as $operation) {
-            if (!is_array($operation) || !array_key_exists('op', $operation)) {
+        $parsed = [];
+        foreach ($operations as $operation) {
+            if (!is_array($operation) || !is_string($operation['op'] ?? null)) {
                 $this->throwError(400, "Each PATCH operation must define an 'op'.");
             }
+            $path = $operation['path'] ?? '';
+            if (!is_string($path)) {
+                $this->throwError(400, "The 'path' of a PATCH operation must be a string.");
+            }
+            $parsed[] = ['op' => strtolower($operation['op']), 'path' => trim($path), 'value' => $operation['value'] ?? null];
         }
-        return $payload['Operations'];
+        return $parsed;
     }
 
-    private function applyUserAddReplace(User $user, string $userID, string $op, mixed $path, mixed $value): void
+    private function applyUserAddReplace(User $user, string $op, string $path, mixed $value): void
     {
-        if ($path === null || $path === '') {
-            if (!is_array($value)) {
-                $this->throwError(400, 'A PATCH add/replace without a path requires an object value.');
-            }
-            foreach ($value as $attributePath => $attributeValue) {
-                $this->setUserAttribute($user, $userID, $op, $attributePath, $attributeValue);
-            }
+        if ($path !== '') {
+            $this->setUserAttribute($user, $op, $path, $value);
             return;
         }
-        $this->setUserAttribute($user, $userID, $op, $path, $value);
+        foreach ($this->attributesWithoutPath($value) as $attributePath => $attributeValue) {
+            $this->setUserAttribute($user, $op, $attributePath, $attributeValue);
+        }
     }
 
-    private function applyUserRemove(User $user, mixed $path): void
+    // The value of an add or replace without a path: an object of attributes.
+    // Clients often send the whole resource back, so what only the server sets,
+    // or what is not stored at all, is left out rather than refused.
+    /** @return array<string, mixed> */
+    private function attributesWithoutPath(mixed $value): array
+    {
+        if (!is_array($value) || ($value !== [] && array_is_list($value))) {
+            $this->throwError(400, 'A PATCH add/replace without a path requires an object value.');
+        }
+        /** @var array<string, mixed> $value */
+        return array_filter($value, fn(string $name): bool => !in_array(strtolower($name), ['schemas', 'id', 'externalid', 'meta'], true), ARRAY_FILTER_USE_KEY);
+    }
+
+    // A PATCH path in lower case, as attribute names are case-insensitive, and
+    // without the URN of the core schema, which a client may put in front.
+    private static function normalizePath(string $path, string $schema): string
+    {
+        $path = strtolower($path);
+        $prefix = strtolower($schema) . ':';
+        return str_starts_with($path, $prefix) ? substr($path, strlen($prefix)) : $path;
+    }
+
+    // The attribute of a user a PATCH path means, or null. The one e-mail
+    // address is reported as a list with a single entry, so the paths that
+    // select this entry mean the address, too.
+    private static function userAttribute(string $path): ?string
+    {
+        $path = self::normalizePath($path, User::SCHEMA);
+        if (preg_match('/^emails(\[\s*(type\s+eq\s+"work"|primary\s+eq\s+true)\s*\])?(\.value)?$/D', $path) || $path === 'email') {
+            return 'email';
+        }
+        return match ($path) {
+            'username', 'displayname', 'name', 'active', 'password' => $path,
+            'name.familyname', 'familyname' => 'familyname',
+            'name.givenname', 'givenname' => 'givenname',
+            default => null,
+        };
+    }
+
+    private function applyUserRemove(User $user, string $path): void
     {
         if ($this->isCustomAttributeRoot($path)) {
             $user->clearCustomAttributes();
@@ -1110,31 +938,32 @@ class SCIM
             $user->removeCustomAttribute($customName);
             return;
         }
-        switch ($path) {
-            case 'displayName':
+        switch (self::userAttribute($path)) {
+            case 'displayname':
                 $user->setDisplayName('');
                 break;
-            case 'name.familyName':
-            case 'familyName':
+            case 'name':
+                $user->setFamilyName('');
+                $user->setGivenName('');
+                break;
+            case 'familyname':
                 $user->setFamilyName('');
                 break;
-            case 'name.givenName':
-            case 'givenName':
+            case 'givenname':
                 $user->setGivenName('');
                 break;
             case 'email':
-            case 'emails':
                 $user->setEmail('');
                 break;
             case 'active':
                 $user->setActive(false);
                 break;
             default:
-                $this->throwError(400, "The attribute '" . htmlentities((string) $path, ENT_QUOTES) . "' cannot be removed via PATCH.");
+                $this->throwError(400, "The attribute '" . htmlentities($path, ENT_QUOTES) . "' cannot be removed via PATCH.");
         }
     }
 
-    private function setUserAttribute(User $user, string $userID, string $op, mixed $path, mixed $value): void
+    private function setUserAttribute(User $user, string $op, string $path, mixed $value): void
     {
         // The whole custom-attribute set. 'add' merges into what is already
         // stored, 'replace' swaps the set wholesale (RFC 7644 §3.5.2).
@@ -1156,63 +985,55 @@ class SCIM
             $user->setCustomAttribute($customName, $value);
             return;
         }
-        switch ($path) {
-            case 'userName':
-                if ($this->userProvider->exists('userName', $value)) {
-                    $existing = $this->userProvider->read('userName', $value);
-                    if ($existing->getId() !== $userID) {
-                        $this->throwError(400, 'The username has already been taken by another user.');
+        switch (self::userAttribute($path)) {
+            case 'username':
+                $user->setUserName(Sanitizer::requireString($value));
+                break;
+            case 'displayname':
+                $user->setDisplayName(Sanitizer::requireString($value));
+                break;
+            case 'name':
+                foreach ($this->parseName($value) as $part => $partValue) {
+                    if ($part === 'familyName') {
+                        $user->setFamilyName($partValue);
+                    } elseif ($part === 'givenName') {
+                        $user->setGivenName($partValue);
                     }
                 }
-                $user->setUserName($value);
                 break;
-            case 'displayName':
-                $user->setDisplayName($value);
+            case 'familyname':
+                $user->setFamilyName(Sanitizer::requireString($value));
                 break;
-            case 'name.familyName':
-            case 'familyName':
-                $user->setFamilyName($value);
-                break;
-            case 'name.givenName':
-            case 'givenName':
-                $user->setGivenName($value);
+            case 'givenname':
+                $user->setGivenName(Sanitizer::requireString($value));
                 break;
             case 'active':
-                $user->setActive($this->toBool($value));
+                $user->setActive(Sanitizer::requireBoolean($value));
                 break;
             case 'password':
-                $user->setPassword($value);
+                $user->setPassword(Sanitizer::requireString($value));
                 break;
             case 'email':
-            case 'emails':
-                $user->setEmail($this->extractEmail($value));
+                $user->setEmail(User::emailFromSCIM($value));
                 break;
             default:
-                $this->throwError(400, "The attribute '" . htmlentities((string) $path, ENT_QUOTES) . "' cannot be modified via PATCH.");
+                $this->throwError(400, "The attribute '" . htmlentities($path, ENT_QUOTES) . "' cannot be modified via PATCH.");
         }
     }
 
     // True when a PATCH path addresses the custom attribute set as a whole:
     // either the bare extension URN, or the storage-shaped 'customAttributes'
     // alias that mirrors the other flat paths this handler accepts.
-    private function isCustomAttributeRoot(mixed $path): bool
+    private function isCustomAttributeRoot(string $path): bool
     {
-        if (!is_string($path)) {
-            return false;
-        }
-        $path = trim($path);
         return strcasecmp($path, User::CUSTOM_SCHEMA) === 0 || strcasecmp($path, 'customAttributes') === 0;
     }
 
     // Extracts the attribute name from a path that addresses a single custom
     // attribute — the fully qualified '<urn>:<name>' form of RFC 7644 §3.5.2, or
     // the 'customAttributes.<name>' alias. Returns null for any other path.
-    private function customAttributeName(mixed $path): ?string
+    private function customAttributeName(string $path): ?string
     {
-        if (!is_string($path)) {
-            return null;
-        }
-        $path = trim($path);
         foreach ([User::CUSTOM_SCHEMA . ':', 'customAttributes.'] as $prefix) {
             if (strncasecmp($path, $prefix, strlen($prefix)) === 0) {
                 $name = substr($path, strlen($prefix));
@@ -1222,171 +1043,131 @@ class SCIM
         return null;
     }
 
-    private function extractEmail(mixed $value): string
+    private function applyGroupOperation(Group $group, string $op, string $path, mixed $value): void
     {
-        if (is_array($value)) {
-            $first = $value[0] ?? $value;
-            if (is_array($first) && array_key_exists('value', $first)) {
-                return (string) $first['value'];
-            }
-            if (is_string($first)) {
-                return $first;
-            }
-            return '';
+        if (!in_array($op, ['add', 'replace', 'remove'], true)) {
+            $this->throwError(400, "Unsupported PATCH operation '" . htmlentities($op, ENT_QUOTES) . "'.");
         }
-        return (string) $value;
+        $attribute = self::normalizePath($path, Group::SCHEMA);
+        if ($attribute === '' && $op !== 'remove') {
+            foreach ($this->attributesWithoutPath($value) as $name => $attributeValue) {
+                if ($name === '') {
+                    $this->throwError(400, 'An attribute name was empty.');
+                }
+                $this->applyGroupOperation($group, $op, $name, $attributeValue);
+            }
+        } elseif ($attribute === 'displayname' && $op !== 'remove') {
+            $this->setGroupDisplayName($group, $value);
+        } elseif ($attribute === 'members') {
+            $this->patchMembers($group, $op, $value);
+        } elseif ($op === 'remove' && preg_match('/^members\[\s*value\s+eq\s+"([^"]*)"\s*\]$/D', $attribute, $matches)) {
+            $group->removeMember($matches[1]);
+        } else {
+            // Among them any other members[...] filter: taking it for "all
+            // members" would empty the group.
+            $this->throwError(400, "The operation '" . $op . "' is not supported for '" . htmlentities($path, ENT_QUOTES) . "'.");
+        }
     }
 
-    private function applyGroupOperation(Group $group, string $groupID, string $op, mixed $path, mixed $value): void
+    private function patchMembers(Group $group, string $op, mixed $value): void
     {
-        $targetsMembers = false;
-        $memberFilterId = null;
-        if (is_string($path)) {
-            if ($path === 'members') {
-                $targetsMembers = true;
-            } elseif (str_starts_with($path, 'members[')) {
-                $targetsMembers = true;
-                if (preg_match('/[a-f0-9]{8}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{4}\-[a-f0-9]{12}/', $path, $matches)) {
-                    $memberFilterId = $matches[0];
-                }
-            }
-        }
-
-        if ($targetsMembers) {
-            switch ($op) {
-                case 'add':
-                    foreach ($this->extractMemberIds($value) as $id) {
-                        $group->addMember($id);
-                    }
-                    break;
-                case 'replace':
-                    $group->setMembers($this->extractMemberIds($value));
-                    break;
-                case 'remove':
-                    if ($memberFilterId !== null) {
-                        $group->removeMember($memberFilterId);
-                    } elseif ($value !== null) {
-                        foreach ($this->extractMemberIds($value) as $id) {
-                            $group->removeMember($id);
-                        }
-                    } else {
-                        $group->setMembers([]);
-                    }
-                    break;
-                default:
-                    $this->throwError(400, "Unsupported PATCH operation '" . htmlentities((string) $op, ENT_QUOTES) . "'.");
-            }
+        if ($op === 'remove' && $value === null) {
+            $group->setMembers([]);
             return;
         }
-
-        if ($op === 'add' || $op === 'replace') {
-            if ($path === 'displayName') {
-                $this->setGroupDisplayName($group, $groupID, $value);
-                return;
-            }
-            if ($path === null || $path === '') {
-                if (!is_array($value)) {
-                    $this->throwError(400, 'A PATCH add/replace without a path requires an object value.');
-                }
-                foreach ($value as $attribute => $attributeValue) {
-                    if ($attribute === 'displayName') {
-                        $this->setGroupDisplayName($group, $groupID, $attributeValue);
-                    } elseif ($attribute === 'members') {
-                        $group->setMembers($this->extractMemberIds($attributeValue));
-                    } else {
-                        $this->throwError(400, "The attribute '" . htmlentities((string) $attribute, ENT_QUOTES) . "' cannot be modified via PATCH.");
-                    }
-                }
-                return;
-            }
-            $this->throwError(400, "The attribute '" . htmlentities((string) $path, ENT_QUOTES) . "' cannot be modified via PATCH.");
+        $members = Group::memberIdsFromSCIM($value);
+        if ($op === 'replace') {
+            $group->setMembers($members);
+            return;
         }
-
-        $this->throwError(400, "Unsupported PATCH operation '" . htmlentities((string) $op, ENT_QUOTES) . "' for path '" . htmlentities((string) $path, ENT_QUOTES) . "'.");
+        foreach ($members as $member) {
+            $op === 'add' ? $group->addMember($member) : $group->removeMember($member);
+        }
     }
 
-    // Normalizes a SCIM `members` value (list of {value:...} objects, a single
-    // such object, or plain id strings) into a flat array of member ids.
-    /** @param array<int, array{value: string}|string>|array{value: string}|string|null $value */
-    private function extractMemberIds(mixed $value): array
+    private function setGroupDisplayName(Group $group, mixed $value): void
     {
-        $ids = [];
-        if (is_array($value)) {
-            if (array_key_exists('value', $value) && !is_array($value['value'])) {
-                $ids[] = $value['value'];
-            } else {
-                foreach ($value as $member) {
-                    if (is_array($member) && array_key_exists('value', $member)) {
-                        $ids[] = $member['value'];
-                    } elseif (is_string($member)) {
-                        $ids[] = $member;
-                    }
-                }
-            }
-        } elseif (is_string($value)) {
-            $ids[] = $value;
-        }
-        return $ids;
-    }
-
-    private function setGroupDisplayName(Group $group, string $groupID, mixed $value): void
-    {
-        if (!is_string($value) || $value === '') {
+        if (!is_string($value) || trim($value) === '') {
             $this->throwError(400, "The 'displayName' value is invalid.");
-        }
-        if ($group->getDisplayName() === 'Administrators' && $value !== 'Administrators') {
-            $this->throwError(403, 'The Administrators group cannot be renamed.');
-        }
-        if ($this->groupProvider->exists('displayName', $value)) {
-            $existing = $this->groupProvider->read('displayName', $value);
-            if ($existing->getId() !== $groupID) {
-                $this->throwError(400, 'The displayname has already been taken by another group.');
-            }
         }
         $group->setDisplayName($value);
     }
 
-    private function toBool(mixed $value): bool
+    // Runs entity and provider calls for a handler and converts the EXCEPTION_*
+    // codes they throw into a refusal the client may see. A SCIMException is
+    // one already and passes through.
+    /**
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    private function convertExceptions(string $action, callable $callback): mixed
     {
-        if (is_bool($value)) {
-            return $value;
+        try {
+            return $callback();
+        } catch (SCIMException $e) {
+            throw $e;
+        } catch (Exception $e) {
+            error_log($action . ' failed: ' . $e->getMessage());
+            $this->throwError($this->statusForException($e->getMessage()), $this->messageForException($e->getMessage()));
         }
-        if (is_int($value)) {
-            return $value === 1;
-        }
-        if (is_string($value)) {
-            return in_array(strtolower($value), ['1', 'true', 'yes', 'on'], true);
-        }
-        return (bool) $value;
     }
 
     // Maps a domain exception code (thrown by entities/providers) to an HTTP
-    // status for PATCH error responses.
+    // status. Only the codes listed here are the client's doing; anything else,
+    // an unwritable data directory for instance, is a server fault.
     private function statusForException(string $code): int
     {
         switch ($code) {
+            case 'EXCEPTION_INVALID_TYPE':
+            case 'EXCEPTION_INVALID_EMAIL':
+            case 'EXCEPTION_INVALID_USER_NAME':
+            case 'EXCEPTION_INVALID_PASSWORD':
+            case 'EXCEPTION_INVALID_ATTRIBUTE_NAME':
+            case 'EXCEPTION_RESERVED_ATTRIBUTE_NAME':
+            case 'EXCEPTION_INVALID_ATTRIBUTE_VALUE':
+            case 'EXCEPTION_EMPTY_ID':
+            case 'EXCEPTION_INVALID_PASSKEY':
+            case 'EXCEPTION_INVALID_PASSKEY_NAME':
+            case 'EXCEPTION_PASSKEY_CEREMONY_MISSING':
+            case 'EXCEPTION_PASSKEY_VERIFICATION_FAILED':
+                return 400;
+            case 'EXCEPTION_PASSKEY_REAUTHENTICATION_REQUIRED':
+                return 401;
+            case 'EXCEPTION_BUILTIN_GROUP':
+                return 403;
+            case 'EXCEPTION_ENTRY_NOT_EXIST':
+                return 404;
+            case 'EXCEPTION_LAST_ADMIN':
             case 'EXCEPTION_DUPLICATE_EMAIL':
             case 'EXCEPTION_USER_ALREADY_EXIST':
             case 'EXCEPTION_GROUP_ALREADY_EXIST':
             case 'EXCEPTION_PASSKEY_ALREADY_EXIST':
                 return 409;
-            case 'EXCEPTION_PASSKEY_REAUTHENTICATION_REQUIRED':
-                return 401;
             default:
-                return 400;
+                return 500;
         }
     }
 
+    // Refuses the request. runRouter() answers with the SCIM error body.
     public function throwError(int $statusCode, string $description): never
     {
-        header('Content-Type: application/scim+json', true, $statusCode);
-        exit(json_encode(
-            [
-                'schemas' => ['urn:ietf:params:scim:api:messages:2.0:Error'],
-                'detail' => $description,
-                'status' => $statusCode
-            ]
-        ));
+        throw new SCIMException($statusCode, $description);
+    }
+
+    // Emits a SCIM error body (RFC 7644 §3.12). Output buffered since
+    // $bufferLevel, such as the router's buffer for a HEAD request or a body
+    // that was cut short, is dropped first.
+    private function emitError(int $statusCode, string $description, int $bufferLevel): void
+    {
+        while (ob_get_level() > $bufferLevel) {
+            ob_end_clean();
+        }
+        $this->emitScim([
+            'schemas' => ['urn:ietf:params:scim:api:messages:2.0:Error'],
+            'detail' => $description,
+            'status' => (string) $statusCode,
+        ], $statusCode);
     }
 
     // Refuses plaintext HTTP when HTTPS is required, and sends HSTS over HTTPS.
@@ -1436,8 +1217,16 @@ class SCIM
                 return 'A user with that username already exists.';
             case 'EXCEPTION_GROUP_ALREADY_EXIST':
                 return 'A group with that display name already exists.';
+            case 'EXCEPTION_BUILTIN_GROUP':
+                return 'The ' . GroupProvider::ADMINISTRATORS . ' group cannot be renamed or deleted.';
+            case 'EXCEPTION_LAST_ADMIN':
+                return 'At least one active administrator is required.';
             case 'EXCEPTION_DUPLICATE_EMAIL':
                 return 'A user with that email already exists.';
+            case 'EXCEPTION_STORE_DAMAGED':
+                return 'A stored file is unreadable, so it is unknown which names are taken. The error log of the server names the file.';
+            case 'EXCEPTION_INVALID_TYPE':
+                return 'An attribute value is missing or has the wrong type.';
             case 'EXCEPTION_INVALID_EMAIL':
                 return "The 'emails' value is not a valid email address.";
             case 'EXCEPTION_INVALID_USER_NAME':
@@ -1471,43 +1260,22 @@ class SCIM
         }
     }
 
-    // Installs a safety net so an uncaught error never leaks a PHP stack trace
-    // to the client. Disables display_errors (errors go to the log instead),
-    // and converts any uncaught exception or fatal into a clean SCIM 500 error
-    // body. Wired from runRouter() so it only affects live request handling,
-    // not unit tests that call handler methods directly.
+    // A fatal error cannot be caught, so runRouter() would never see it: keep PHP
+    // from printing it to the client (it goes to the log) and answer with a
+    // clean SCIM 500 instead.
     private function installErrorHandling(): void
     {
         ini_set('display_errors', '0');
         ini_set('log_errors', '1');
 
-        set_exception_handler(function (\Throwable $e) {
-            error_log('SCIM uncaught exception: ' . $e);
-            $this->emitInternalError();
-        });
-
         register_shutdown_function(function () {
             $error = error_get_last();
             $fatal = [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR];
-            if ($error !== null && in_array($error['type'], $fatal, true)) {
+            if ($error !== null && in_array($error['type'], $fatal, true) && !headers_sent()) {
                 error_log('SCIM fatal error: ' . $error['message'] . ' in ' . $error['file'] . ':' . $error['line']);
-                $this->emitInternalError();
+                $this->emitError(500, 'An internal server error occurred.', ob_get_level());
             }
         });
     }
 
-    // Emits a generic SCIM 500 error, but only if nothing has been sent yet,
-    // so a fault mid-response cannot corrupt an already-started body.
-    private function emitInternalError(): void
-    {
-        if (headers_sent()) {
-            return;
-        }
-        header('Content-Type: application/scim+json', true, 500);
-        echo json_encode([
-            'schemas' => ['urn:ietf:params:scim:api:messages:2.0:Error'],
-            'detail' => 'An internal server error occurred.',
-            'status' => 500
-        ]);
-    }
 }

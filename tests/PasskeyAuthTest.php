@@ -1,14 +1,14 @@
 <?php
 
 use PHPUnit\Framework\TestCase;
-use VoltCMS\UserAccess\AuditLog;
-use VoltCMS\UserAccess\GroupProvider;
-use VoltCMS\UserAccess\PasskeyAuth;
-use VoltCMS\UserAccess\PasskeyProvider;
-use VoltCMS\UserAccess\SessionAuth;
-use VoltCMS\UserAccess\User;
-use VoltCMS\UserAccess\UserProvider;
-use VoltCMS\UserAccess\Utils;
+use InStacks\UserAccess\AuditLog;
+use InStacks\UserAccess\GroupProvider;
+use InStacks\UserAccess\PasskeyAuth;
+use InStacks\UserAccess\PasskeyProvider;
+use InStacks\UserAccess\SessionAuth;
+use InStacks\UserAccess\User;
+use InStacks\UserAccess\UserProvider;
+use InStacks\UserAccess\Utils;
 
 // Runs real WebAuthn ceremonies against PasskeyAuth. The tests play the
 // authenticator themselves: a P-256 key pair per credential, "none"
@@ -49,7 +49,7 @@ class PasskeyAuthTest extends TestCase
         // in with the password, through a SessionAuth built on these providers.
         self::resetSessionAuth();
         $this->sessionAuth = SessionAuth::getInstance($this->userProvider, $this->groupProvider);
-        $this->sessionAuth->login('passkeyuser', 'password');
+        $this->sessionAuth->login('passkeyuser', 'password', $this->sessionAuth->getCsrfToken());
     }
 
     protected function tearDown(): void
@@ -516,7 +516,7 @@ class PasskeyAuthTest extends TestCase
     {
         self::ageAuthentication(PasskeyAuth::DEFAULT_REAUTHENTICATION_WINDOW);
 
-        $this->assertTrue($this->sessionAuth->confirmPassword('password'));
+        $this->assertTrue($this->sessionAuth->confirmPassword('password', $this->sessionAuth->getCsrfToken()));
         $options = $this->passkeyAuth->getRegistrationOptions($this->user);
         $this->assertSame(self::RP_ID, $options['rp']['id']);
     }
@@ -525,7 +525,7 @@ class PasskeyAuthTest extends TestCase
     {
         $credential = $this->registerPasskey();
         $this->sessionAuth->logout();
-        $this->sessionAuth->loginWithPasskey($this->passkeyAuth, $this->signAssertion($this->passkeyAuth->getLoginOptions(), $credential));
+        $this->sessionAuth->loginWithPasskey($this->passkeyAuth, $this->signAssertion($this->passkeyAuth->getLoginOptions(), $credential), $this->sessionAuth->getCsrfToken());
 
         $options = $this->passkeyAuth->getRegistrationOptions($this->user);
         $this->assertCount(1, $options['excludeCredentials']);
@@ -547,7 +547,7 @@ class PasskeyAuthTest extends TestCase
         $credential = $this->registerPasskey();
         $assertion = $this->signAssertion($this->passkeyAuth->getLoginOptions(), $credential, 1, 'https://evil.example');
 
-        $this->assertFalse($this->sessionAuth->loginWithPasskey($this->passkeyAuth, $assertion));
+        $this->assertFalse($this->sessionAuth->loginWithPasskey($this->passkeyAuth, $assertion, $this->sessionAuth->getCsrfToken()));
         $this->assertFalse($this->sessionAuth->isLoggedIn());
     }
 

@@ -1,6 +1,6 @@
-# VoltCMS UserAccess
+# inStacks UserAccess
 
-[![CI](https://github.com/voltcms/useraccess/actions/workflows/ci.yml/badge.svg)](https://github.com/voltcms/useraccess/actions/workflows/ci.yml)
+[![CI](https://github.com/instacks/useraccess/actions/workflows/ci.yml/badge.svg)](https://github.com/instacks/useraccess/actions/workflows/ci.yml)
 
 A small, dependency‑light **PHP 8 library for user and access management**. It stores
 users and groups in a flat‑file JSON database and exposes them through a **SCIM 2.0**
@@ -8,7 +8,7 @@ users and groups in a flat‑file JSON database and exposes them through a **SCI
 authentication helpers for protecting pages and provisioning from an identity provider (Okta,
 Entra ID, …).
 
-It is published as a Composer package (PSR‑4 namespace `VoltCMS\UserAccess\` → `src/`) and is
+It is published as a Composer package (PSR‑4 namespace `InStacks\UserAccess\` → `src/`) and is
 meant to be **embedded in a host application**, not run standalone. The `demo/` directory shows
 a complete, fully‑authenticated integration.
 
@@ -46,59 +46,46 @@ a complete, fully‑authenticated integration.
   plus discovery (`/ServiceProviderConfig`, `/ResourceTypes`, `/Schemas`) and `/Me`.
   Responses use `application/scim+json`.
 - **Three authentication modes**, usable together:
-  - PHP **session** login (CSRF‑protected, session‑fixation hardened), by password or by
+  - PHP **session** login (CSRF‑protected; ends with a password change), by password or by
     **passkey**;
   - HTTP **Basic**;
   - OAuth **Bearer** token (for IdP provisioning).
 - **Secure by default** — the SCIM router requires an authenticated administrator unless you
   explicitly opt out.
 - **Security hardening built in**: bcrypt password hashing with an 8–72 char policy,
-  shared‑storage brute‑force lockout, optional HTTPS enforcement + HSTS, proxy‑aware HTTPS
-  detection, data‑directory web‑access protection, and an append‑only **audit log** of admin
-  actions.
+  shared‑storage brute‑force lockout, optional HTTPS enforcement + HSTS, data‑directory
+  web‑access protection, and an append‑only **audit log** of admin actions and sign‑ins.
 - **Passkeys (WebAuthn)**, optional — username‑less, phishing‑resistant sign‑in built on
   [web-auth/webauthn-lib](https://github.com/web-auth/webauthn-lib), with self‑service
   registration and removal. Install that package only if you want passkeys.
 - **Custom user attributes** — store host‑defined fields on a user; they are exposed over SCIM
   through a schema extension.
-- **No SQL** — a flat‑file JSON store (`voltcms/filedb`) with a process‑wide write mutex.
+- **No SQL** — a flat‑file JSON store (`instacks/filedb`) with a process‑wide write mutex.
 - Small, framework‑light, easy to read and audit.
 
 ## Requirements
 
 - **PHP ≥ 8.4**.
-- For passkeys only: `web-auth/webauthn-lib` ^5.3.13 and the `openssl` extension.
+- For passkeys only: `web-auth/webauthn-lib` ^5.3.18 and the `openssl` extension.
 - **Composer 2**.
 - A web server that routes unknown paths to a front controller and passes the `Authorization`
   header through (Apache rewrite provided in `demo/api/.htaccess`; nginx `try_files` works too).
 
 ## Installation
 
-This package is distributed via its Git repository. Add it to your project's `composer.json`:
-
-```json
-{
-    "repositories": [
-        { "type": "vcs", "url": "https://github.com/voltcms/useraccess" }
-    ],
-    "require": {
-        "voltcms/useraccess": "^2.0"
-    }
-}
-```
-
 ```bash
-composer update voltcms/useraccess
+composer require instacks/useraccess
 ```
 
 The Composer package contains only `src/` (plus `composer.json`, this README and the license);
-the demo and tests are in the repository.
+the demo and tests are in the repository. Coming from 2.x? Read
+[UPGRADE.md](https://github.com/instacks/useraccess/blob/main/UPGRADE.md).
 
 Passkeys are optional. Their library brings about 30 packages (~4.5 MB), so it is a Composer
 `suggest` rather than a requirement; add it only if you use [`PasskeyAuth`](#passkeys):
 
 ```bash
-composer require web-auth/webauthn-lib:^5.3.13
+composer require web-auth/webauthn-lib:^5.3.18
 ```
 
 Or, working inside this repository directly (dev dependencies include webauthn-lib):
@@ -117,20 +104,20 @@ under `/scim/...` reaches this file.
 <?php
 require __DIR__ . '/vendor/autoload.php';
 
-use VoltCMS\UserAccess\UserProvider;
-use VoltCMS\UserAccess\GroupProvider;
-use VoltCMS\UserAccess\SCIM;
+use InStacks\UserAccess\UserProvider;
+use InStacks\UserAccess\GroupProvider;
+use InStacks\UserAccess\SCIM;
 
 // 1. Persistence — keep the data directory OUTSIDE the web root (see Security).
-$userProvider  = UserProvider::getInstance(['directory' => '/var/lib/voltcms/users']);
-$groupProvider = GroupProvider::getInstance(['directory' => '/var/lib/voltcms/groups']);
+$userProvider  = UserProvider::getInstance(['directory' => '/var/lib/useraccess/users']);
+$groupProvider = GroupProvider::getInstance(['directory' => '/var/lib/useraccess/groups']);
 
 // 2. The SCIM app. Authentication is ENFORCED by default (admin required).
 $app = new SCIM($userProvider, $groupProvider);
 
 // 3. Recommended production hardening:
 $app->setHttpsPolicy(true);                       // refuse plaintext HTTP, send HSTS
-$app->setAuditLogDirectory('/var/log/voltcms');   // audit admin actions
+$app->setAuditLogDirectory('/var/log/useraccess');   // audit admin actions, failed sign-ins
 $app->setBearerTokens([getenv('SCIM_BEARER')]);   // let your IdP provision via Bearer
 
 // 4. Route the request.
@@ -146,21 +133,44 @@ group. Membership in it == administrator. Seed your first admin once (see the de
 | Piece | Responsibility |
 |-------|----------------|
 | `User`, `Group` | Plain entities. Field validation lives in setters; `toSCIM()`/`fromSCIM()` convert to/from SCIM. |
-| `UserProvider`, `GroupProvider` | Singleton persistence (CRUD) over `voltcms/filedb`. Depend on the `*ProviderInterface`. |
+| `UserProvider`, `GroupProvider` | Singleton persistence (CRUD) over `instacks/filedb`. Depend on the `*ProviderInterface`. |
 | `SCIM` | The SCIM 2.0 router + request handlers — the main integration point. |
 | `SessionAuth` | Session login/logout (password or passkey), CSRF, group enforcement. |
 | `Passkey`, `PasskeyProvider` | A user's WebAuthn credentials and their FileDB store. |
 | `PasskeyAuth` | Passkey registration and sign‑in ceremonies (wraps webauthn-lib). |
 | `HeaderAuth` / `BearerAuth` | Stateless HTTP Basic / OAuth Bearer checks. |
-| `LoginThrottle` | Shared brute‑force lockout (identifier + IP). |
-| `Lock` | Process‑wide reentrant write mutex for the flat‑file store. |
+| `LoginThrottle` | Shared brute‑force lockout (account + IP). |
+| `DocumentStore` | What all providers share: exact lookups, skipping of damaged files. |
+| `StoredDocument` | Reads a stored document with the types an entity needs. |
+| `Lock` | Reentrant write mutex for the flat‑file store. |
 | `AuditLog` | Append‑only JSON‑Lines audit trail. |
+| `SCIMException` | A refused SCIM request; the router turns it into the SCIM error body. |
 | `Utils` | `isHttps()`, `protectDirectory()`, base64url, page‑protection helpers. |
 
 - **IDs** are UUIDs. `_id`, `_created`, `_modified` are managed metadata.
 - **Passwords** are hashed with `password_hash(PASSWORD_DEFAULT)`; the hash is stored on disk
   but **stripped from all API responses**.
-- **Writes are serialized** through `Lock::exclusive()`; reads are not locked.
+- **Writes are serialized** through `Lock::exclusive()`; reads are not locked. A document is
+  written to a file of its own first and then moved into place, so a reader sees the old or the
+  new version, never half of one. To change a stored entity, read it inside the lock as well:
+
+  ```php
+  Lock::exclusive(function () use ($userProvider, $id): void {
+      $user = $userProvider->read('id', $id);
+      $user->setDisplayName('Jane');
+      $userProvider->update($user);
+  });
+  ```
+- **Lookups are exact** apart from upper and lower case; `*` has no special meaning.
+- **User names and e‑mail addresses are unique**, also across each other: nobody can take the
+  address of somebody else as a user name. User names are 1 to 254 unaccented letters, digits and
+  `_ - . + @`.
+- **There is always an administrator.** `Administrators` cannot be renamed or deleted
+  (`EXCEPTION_BUILTIN_GROUP`), and its last active member can be neither removed, deactivated
+  nor deleted (`EXCEPTION_LAST_ADMIN`).
+- **A damaged file does not stop the others.** It is skipped and named in the error log. As
+  nobody knows whose name it holds, creating or renaming entries of that kind fails with
+  `EXCEPTION_STORE_DAMAGED` (a 500 over SCIM) until the file is repaired or removed.
 
 ## The SCIM API
 
@@ -199,15 +209,31 @@ curl -X POST https://host/scim/users \
 Notes:
 - **`active` on write**: omit it and create defaults to `active: true`; a `PUT` that omits it
   preserves the current value. Only an explicit boolean/int changes it.
-- **Pagination**: 1‑based `startIndex` + `count`; `totalResults` is the full filtered count.
-- **Filtering**: a single `attribute eq "value"` expression, for both users and groups.
+- **Pagination**: 1‑based `startIndex` + `count`; `totalResults` is the full filtered count. A
+  filtered list returns at most 200 entries at a time.
+- **Filtering**: a single `attribute eq "value"` expression. Users: `id`, `userName`,
+  `displayName`, `name.familyName`, `name.givenName`, `emails`, `emails.value`, `active`. Groups:
+  `id`, `displayName`. Anything else is a 400.
+- **PATCH paths** of a user: `userName`, `displayName`, `name`, `name.familyName`,
+  `name.givenName`, `active`, `password`, `emails` (also `emails.value`,
+  `emails[type eq "work"].value`, `emails[primary eq true].value`) and the
+  [custom attributes](#custom-user-attributes); of a group: `displayName`, `members` and, to
+  remove one, `members[value eq "<id>"]`. Without a path, the value is an object of attributes.
+- **One e‑mail address** per user is stored: the primary one if a client sends several.
+- **Entity tags**: a user or group comes with an `ETag`. Send it back as `If-None-Match` to get
+  a 304 when nothing changed, or as `If-Match` with a change to get a 412 when somebody else was
+  faster.
+- **Schemas**: only the core schema, the custom attribute extension and the enterprise extension
+  (accepted, not stored) may be declared.
+- **Errors**: a malformed request is a 400, a taken name a 409, a fault of the server a 500
+  without details; those are in the error log.
 
 ## Custom user attributes
 
 A host application can store its own fields on a user — a department, an employee number, a
 tenant id — without changing this library. They are persisted next to the core fields and are
 carried over SCIM in the extension schema
-`urn:ietf:params:scim:schemas:extension:voltcms:2.0:User` (`User::CUSTOM_SCHEMA`), which is
+`urn:ietf:params:scim:schemas:extension:useraccess:3.0:User` (`User::CUSTOM_SCHEMA`), which is
 how RFC 7643 §3.3 says non‑core attributes should travel. The extension is advertised by
 `/scim/ResourceTypes/User` (`schemaExtensions`) and `/scim/Schemas`.
 
@@ -245,11 +271,11 @@ curl -X POST https://host/scim/users \
   -d '{
         "schemas": [
           "urn:ietf:params:scim:schemas:core:2.0:User",
-          "urn:ietf:params:scim:schemas:extension:voltcms:2.0:User"
+          "urn:ietf:params:scim:schemas:extension:useraccess:3.0:User"
         ],
         "userName": "jdoe",
         "password": "correcthorsebattery",
-        "urn:ietf:params:scim:schemas:extension:voltcms:2.0:User": {
+        "urn:ietf:params:scim:schemas:extension:useraccess:3.0:User": {
           "department": "Engineering",
           "employeeNumber": 4711
         }
@@ -261,12 +287,12 @@ alias are accepted):
 
 | `op` | `path` | Effect |
 |------|--------|--------|
-| add / replace | `urn:…:extension:voltcms:2.0:User:department` | Set one attribute |
+| add / replace | `urn:…:extension:useraccess:3.0:User:department` | Set one attribute |
 | add / replace | `customAttributes.department` | Same, alias form |
-| add | `urn:…:extension:voltcms:2.0:User` | Merge an object into the set |
-| replace | `urn:…:extension:voltcms:2.0:User` | Replace the whole set |
-| remove | `urn:…:extension:voltcms:2.0:User:department` | Remove one attribute |
-| remove | `urn:…:extension:voltcms:2.0:User` | Remove all custom attributes |
+| add | `urn:…:extension:useraccess:3.0:User` | Merge an object into the set |
+| replace | `urn:…:extension:useraccess:3.0:User` | Replace the whole set |
+| remove | `urn:…:extension:useraccess:3.0:User:department` | Remove one attribute |
+| remove | `urn:…:extension:useraccess:3.0:User` | Remove all custom attributes |
 
 Responses only carry the extension (and list its URN in `schemas`) when the user actually has
 custom attributes. Filtering on custom attributes is not supported.
@@ -280,18 +306,33 @@ session → HTTP Basic → Bearer):
 
 ```php
 $session = SessionAuth::getInstance($userProvider, $groupProvider);
-$session->login($userNameOrEmail, $password, $csrfToken); // 429 when locked out
-$session->isLoggedIn();
 $session->getCsrfToken();   // echo into your login form / X-CSRF-Token
+$session->login($userNameOrEmail, $password, $csrfToken); // 403 without the token, 429 when locked out
+$session->isLoggedIn();
+$session->renew();          // after the signed-in user changed their own password
 $session->logout();
 ```
 
-Cookies are `httponly` + `samesite=Strict` (and `secure` over HTTPS); the session id is
-regenerated on login. `SessionAuth` also protects arbitrary pages:
-`enforceLoggedIn()`, `isMemberOfGroup($g)`, `enforceMemberOfGroup($g)`.
+- **The CSRF token is required**: as an argument by `login()`, `loginWithPasskey()` and
+  `confirmPassword()`, and in the `X-CSRF-Token` header by every SCIM request other than a GET that
+  is authorized by the session. Check it in your own routes with `isValidCsrfToken($token)`. It
+  changes on sign‑in and sign‑out, so fetch it again after both. HTTP Basic and Bearer requests
+  need none.
+- **A session belongs to a user id and a password.** Each request checks that the user still
+  exists, is active and has the password the session was opened with, so a password change ends
+  every session of the user. A SCIM request that changes the password of its own user keeps its
+  session; after a change in your own code call `renew()`. To check less often, pass a
+  `$refreshTime` in seconds to `getInstance()`.
+- Cookies are `httponly` + `samesite=Strict` (and `secure` over HTTPS); the session id changes on
+  sign‑in and sign‑out.
+
+`SessionAuth` also protects arbitrary pages: `enforceLoggedIn()`, `isMemberOfGroup($g)`,
+`enforceMemberOfGroup($g)`, or `Utils::protectPage()` with a redirect to your login page. That
+page gets the path the visitor came from as `ref`; before redirecting back, check that it starts
+with a single `/`, since anyone can put another value into a link.
 
 **2. HTTP Basic** — `Authorization: Basic base64(user:pass)`. Requires the web server to pass
-the `Authorization` header through. Stateless; throttled by `LoginThrottle`.
+the `Authorization` header through. Stateless; shares the lockout of the session login.
 
 **3. OAuth Bearer** — for machine provisioning from an IdP. Enable with configured tokens:
 
@@ -311,15 +352,15 @@ a password. The WebAuthn ceremonies are delegated to
 [web-auth/webauthn-lib](https://github.com/web-auth/webauthn-lib), the framework‑independent
 library of [webauthn-framework](https://github.com/web-auth/webauthn-framework); UserAccess adds
 storage, session integration and the policy below. That library is optional — install it with
-`composer require web-auth/webauthn-lib:^5.3.13`. Without it everything else works;
+`composer require web-auth/webauthn-lib:^5.3.18`. Without it everything else works;
 `PasskeyAuth::isAvailable()` returns `false` and constructing `PasskeyAuth` throws an exception
 saying what to install, so gate your passkey routes on the former.
 
 ```php
-use VoltCMS\UserAccess\PasskeyAuth;
-use VoltCMS\UserAccess\PasskeyProvider;
+use InStacks\UserAccess\PasskeyAuth;
+use InStacks\UserAccess\PasskeyProvider;
 
-$passkeyProvider = PasskeyProvider::getInstance(['directory' => '/var/lib/voltcms/passkeys']);
+$passkeyProvider = PasskeyProvider::getInstance(['directory' => '/var/lib/useraccess/passkeys']);
 $session  = SessionAuth::getInstance($userProvider, $groupProvider); // holds the challenges
 $passkeys = new PasskeyAuth(
     $userProvider,
@@ -328,7 +369,9 @@ $passkeys = new PasskeyAuth(
     'Example',                 // name the browser shows
     ['https://example.com']    // exact origins the UI is served from
 );
-$passkeys->setAuditLog(new AuditLog('/var/log/voltcms'));   // optional
+$auditLog = new AuditLog('/var/log/useraccess');   // optional
+$passkeys->setAuditLog($auditLog);              // passkeys added and removed
+$session->setAuditLog($auditLog);               // sign-ins
 ```
 
 Each ceremony takes two requests to endpoints you define (`demo/api/index.php` has all of them):
@@ -389,13 +432,14 @@ Browsers offer WebAuthn only in a secure context: serve the UI over HTTPS, or fr
 | Area | What you get | How |
 |------|--------------|-----|
 | **Auth default** | Secure by default (admin required) | `new SCIM($u, $g)` — pass `false` only to opt out |
-| **Transport** | Refuse plaintext HTTP, send HSTS | `$app->setHttpsPolicy(true)` (proxy‑aware via `X-Forwarded-Proto`) |
+| **Transport** | Refuse plaintext HTTP, send HSTS | `$app->setHttpsPolicy(true)`; behind a proxy also `Utils::setTrustForwardedHeaders(true)` |
 | **Passwords** | bcrypt, 8–72 char policy | enforced in `User::validatePassword` |
-| **Brute force** | Lockout by identifier + IP, survives cookie drops | `LoginThrottle` (429 after `maxLoginAttempts` within 900s) |
+| **Brute force** | Lockout by account + IP; name and e‑mail count together | `LoginThrottle` (429 after `maxLoginAttempts` within 900s) |
+| **CSRF** | Token required for every change made through a session | `SessionAuth`, automatic |
 | **Passkeys** | Phishing‑resistant, user‑verified sign‑in; single‑use challenges; clone detection | `PasskeyAuth` + `SessionAuth::loginWithPasskey()` |
 | **Data at rest** | Deny‑all `.htaccess` + `index.html` dropped into data dirs | `Utils::protectDirectory()`, automatic |
-| **Audit** | Append‑only JSON‑Lines of every admin mutation | `$app->setAuditLogDirectory($dir)` |
-| **Concurrency** | Serialized writes, atomic user‑delete | `Lock::exclusive()`, automatic |
+| **Audit** | Append‑only JSON‑Lines of every admin mutation and of sign‑ins | `$app->setAuditLogDirectory($dir)`, `$session->setAuditLog($log)` |
+| **Concurrency** | Serialized read‑change‑write, atomic file replacement | `Lock::exclusive()`, automatic |
 | **Info leak** | No stack traces or internal codes to clients | global handler + `messageForException()` |
 
 **The single most important deployment rule:** the on‑disk JSON documents contain bcrypt
@@ -405,6 +449,23 @@ deny‑all `.htaccess` is Apache‑only defense‑in‑depth; on nginx add:
 ```nginx
 location ~ /data/ { deny all; return 404; }
 ```
+
+**Behind a proxy that terminates TLS**, call `Utils::setTrustForwardedHeaders(true)` before
+anything else. The library then believes `X-Forwarded-Proto` and `X-Forwarded-SSL`, which decide
+about the HTTPS policy, the `secure` cookie flag and the URLs in responses. Only do so when clients
+cannot reach the application past the proxy, since they can send these headers themselves. The
+lockout and the audit log use `REMOTE_ADDR`: have the web server put the address of the client
+there (`mod_remoteip`, nginx `realip`), otherwise all visitors share the address of the proxy, and
+one can lock an account for everybody.
+
+**The audit log** records administrative changes, refused sign‑ins through any method (`outcome`
+`failure`, `reason` `locked` or `credentials`) and successful ones that open a session. It never
+contains what was typed: an unknown identifier is recorded as `unknown`. The library only appends,
+so rotate the file (`logrotate`) and mind that it holds personal data.
+
+**Next to the documents** each data directory holds the lock files `.lock` and `.filedb.lock`, and
+the user directory the failed sign‑ins in `.throttle`. They are not part of the data and need no
+backup. A data directory and everything in it must be writable by the PHP process.
 
 ## Configuration reference
 
@@ -417,16 +478,25 @@ GroupProvider::getInstance(['directory' => '/path/out/of/webroot/groups']);
 $app = new SCIM($userProvider, $groupProvider, $enforceAuthentication = true);
 $app->setHttpsPolicy($requireHttps = true, $hstsMaxAge = 31536000, $includeSubDomains = true);
 $app->setBearerTokens(['token1', 'token2']);
-$app->setAuditLogDirectory('/var/log/voltcms');   // or setAuditLog(new AuditLog($dir))
+$app->setAuditLogDirectory('/var/log/useraccess');   // or setAuditLog(new AuditLog($dir))
 $app->runRouter();
 
 // Session tuning
-SessionAuth::getInstance($userProvider, $groupProvider, $maxLoginAttempts = 10, $refreshTime = 60);
+SessionAuth::getInstance($userProvider, $groupProvider, $maxLoginAttempts = 10, $refreshTime = 0);
+// ... with a lockout of your own: directory, attempts, seconds. HTTP Basic uses the same one.
+SessionAuth::getInstance($userProvider, $groupProvider, throttle: new LoginThrottle('/path/out/of/webroot/throttle', 10, 900));
+$session->setAuditLog(new AuditLog('/var/log/useraccess'));
+
+// Behind a proxy that sets X-Forwarded-Proto (default: false)
+Utils::setTrustForwardedHeaders(true);
+
+// One lock file elsewhere, for storage without file locks (default: in the data directories)
+Lock::setDirectory('/var/lock/useraccess');
 
 // Passkeys
 PasskeyProvider::getInstance(['directory' => '/path/out/of/webroot/passkeys']);
 $passkeys = new PasskeyAuth($userProvider, $passkeyProvider, $rpId, $rpName, $allowedOrigins, $timeoutMs = 300000);
-$passkeys->setAuditLog(new AuditLog('/var/log/voltcms'));
+$passkeys->setAuditLog(new AuditLog('/var/log/useraccess'));
 $passkeys->setReauthenticationWindow($seconds = 300);   // max age of the sign-in that may add a passkey
 ```
 
@@ -459,7 +529,7 @@ other host, export
 
 ```bash
 composer test        # PHPUnit
-composer phpstan      # static analysis (level 2, src/)
+composer phpstan      # static analysis (highest level, src/)
 composer phpcs        # coding-standard check
 ```
 
@@ -471,8 +541,9 @@ committing.
 
 1. **Data directory outside the web root** (+ nginx `deny` if not on Apache).
 2. **Keep authentication enforced** — `new SCIM($u, $g)` (never pass `false`).
-3. `**$app->setHttpsPolicy(true)**` and terminate TLS (works behind a proxy setting
-   `X-Forwarded-Proto`).
+3. `**$app->setHttpsPolicy(true)**` and terminate TLS; behind a proxy, also
+   `Utils::setTrustForwardedHeaders(true)` and the client address in `REMOTE_ADDR` (see
+   [Security & hardening](#security--hardening)).
 4. `**$app->setAuditLogDirectory(...)**` to a path outside the web root.
 5. For IdP provisioning, `**$app->setBearerTokens([...])**` with a long random secret from
    the environment; rotate by listing two.
@@ -492,7 +563,7 @@ library.
 **Steps:**
 
 1. **Add the dependency** via a VCS repository (see [Installation](#installation)); require
-   `voltcms/useraccess: ^2.0`. Run `composer update voltcms/useraccess`.
+   `instacks/useraccess: ^3.0`. Run `composer update instacks/useraccess`.
 2. **Choose a data directory OUTSIDE the web root** (e.g. `/var/lib/<app>/useraccess`). This is
    mandatory — the files hold bcrypt hashes + PII.
 3. **Create a front controller** that your web server routes all `/scim/...` (and any
@@ -502,7 +573,7 @@ library.
    so loudly.
 5. **Pick the auth mode(s)** for the host:
    - Browser UI → `SessionAuth` login flow (see `demo/api/index.php` + `demo/ui/js/useraccess.js`
-     for a working reference, including CSRF), optionally with passkeys via `PasskeyAuth`
+     for a working reference, including the CSRF token every change needs), optionally with passkeys via `PasskeyAuth`
      (see [Passkeys](#passkeys)).
    - IdP provisioning (Okta/Entra) → `setBearerTokens([...])` from an env var.
    - Server‑to‑server scripts → HTTP Basic or Bearer.
@@ -515,7 +586,8 @@ library.
 
 **Conventions to follow if you modify the library:** match the plain‑PHP style (4‑space indent,
 getters/setters, validation in setters, providers are singletons); throw domain errors as
-`\Exception` with stable string codes; keep new mutations inside `Lock::exclusive()` and add a
+`\Exception` with stable string codes; keep new mutations, and the read before them, inside
+`Lock::exclusive()` and add a
 `writeAudit(...)` on their success path; keep `passwordHash` out of any response; run
 `composer test`, `composer phpstan`, and `composer phpcs` before finishing.
 

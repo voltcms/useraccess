@@ -1,7 +1,7 @@
 <?php
 
 use \PHPUnit\Framework\TestCase;
-use \VoltCMS\UserAccess\BearerAuth;
+use \InStacks\UserAccess\BearerAuth;
 
 class BearerAuthTest extends TestCase
 {

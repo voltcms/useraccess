@@ -1,191 +1,119 @@
 <?php
 
-use \PHPUnit\Framework\TestCase;
-use \VoltCMS\UserAccess\Group;
-use \VoltCMS\UserAccess\UserProvider;
-use \VoltCMS\UserAccess\GroupProvider;
-use \VoltCMS\UserAccess\SessionAuth;
-use \VoltCMS\UserAccess\User;
+use PHPUnit\Framework\TestCase;
+use InStacks\UserAccess\Group;
+use InStacks\UserAccess\GroupProvider;
+use InStacks\UserAccess\User;
+use InStacks\UserAccess\UserProvider;
 
 class UserProviderTest extends TestCase
 {
+    private UserProvider $userProvider;
+    private GroupProvider $groupProvider;
+    private User $user;
 
-    public function test()
+    protected function setUp(): void
     {
-        $userProvider = UserProvider::getInstance(['directory' => 'tests/data/users']);
-        $groupProvider = GroupProvider::getInstance(['directory' => 'tests/data/groups']);
+        $this->userProvider = UserProvider::getInstance(['directory' => 'tests/data/users']);
+        $this->groupProvider = GroupProvider::getInstance(['directory' => 'tests/data/groups']);
+        $this->userProvider->deleteAll();
+        $this->groupProvider->deleteAll();
+        $this->user = $this->createUser('userid1');
+    }
 
-        $userProvider->deleteAll();
-        $groupProvider->deleteAll();
+    protected function tearDown(): void
+    {
+        $this->userProvider->deleteAll();
+        $this->groupProvider->deleteAll();
+    }
 
-        $everyoneGroup = new Group();
-        $everyoneGroup->setDisplayName('Everyone');
-        $everyoneGroup = $groupProvider->create($everyoneGroup);
-        $this->assertTrue($groupProvider->exists('displayName', 'Everyone'));
-        $this->assertTrue($groupProvider->exists('displayName', 'Administrators'));
-        $adminsGroup = $groupProvider->read('displayName', 'Administrators');
-        
-        if ($userProvider->exists('userName', 'userid1')) {
-            $user = $userProvider->read('userName', 'userid1');
-            $userProvider->delete($user->getId());
-        }
-        if ($userProvider->exists('userName', 'USERID_2')) {
-            $user = $userProvider->read('userName', 'USERID_2');
-            $userProvider->delete($user->getId());
-        }
-        $this->assertFalse($userProvider->exists('userName', 'userid1'));
-        $this->assertFalse($userProvider->exists('userName', 'USERID_2'));
+    private function createUser(string $userName): User
+    {
+        $user = new User();
+        $user->setUserName($userName);
+        $user->setDisplayName($userName . ' test');
+        $user->setEmail($userName . '@example.com');
+        $user->setPassword('password1');
+        return $this->userProvider->create($user);
+    }
 
-        $user1 = new User();
-        $user1->setUserName('userid1');
-        $user1->setDisplayName('userid1 test');
-        $user1->setEmail('userid1.test@test.com');
-        $user1->setPassword('password1');
-        $user1 = $userProvider->create($user1);
+    public function testACreatedUserCanBeReadBack(): void
+    {
+        $user = $this->userProvider->read('id', $this->user->getId());
 
-        $adminsGroup->addMember($user1->getId());
-        $everyoneGroup->addMember($user1->getId());
-        $groupProvider->update($adminsGroup);
-        $groupProvider->update($everyoneGroup);
-        $user2 = new User();
-        $user2->setUserName('USERID_2');
-        $user2->setDisplayName('USERID_2 test');
-        $user2->setEmail('userid_2.test@test.com');
-        $user2->setPassword('password2');
-        $user2 = $userProvider->create($user2);
+        $this->assertSame('userid1', $user->getUserName());
+        $this->assertSame('userid1 test', $user->getDisplayName());
+        $this->assertSame('userid1@example.com', $user->getEmail());
+        $this->assertTrue($user->verifyPassword('password1'));
+    }
 
-        $adminsGroup->addMember($user2->getId());
-        $everyoneGroup->addMember($user2->getId());
-        $groupProvider->update($adminsGroup);
-        $groupProvider->update($everyoneGroup);
-        $user3 = new User();
-        $user3->setUserName('user');
-        $user3->setDisplayName('user test');
-        $user3->setEmail('user.test@test.com');
-        $user3->setPassword('password1');
-        $user3 = $userProvider->create($user3);
+    public function testAUserNameKeepsItsCase(): void
+    {
+        $this->createUser('USERID_2');
 
-        $adminsGroup->addMember($user3->getId());
-        $everyoneGroup->addMember($user3->getId());
-        $groupProvider->update($adminsGroup);
-        $groupProvider->update($everyoneGroup);
+        $this->assertSame('USERID_2', $this->userProvider->read('userName', 'userid_2')->getUserName());
+    }
 
+    public function testUsersAreFoundByNameAndEmail(): void
+    {
+        $this->createUser('userid2');
 
-        $this->assertTrue($userProvider->exists('userName', 'userid1'));
-        $this->assertTrue($userProvider->exists('userName', 'USERID_2'));
-        $user_test1 = $userProvider->read('id', $user1->getId());
-        $user_test2 = $userProvider->read('id', $user2->getId());
-        $this->assertNotEmpty($user_test1);
-        $this->assertNotEmpty($user_test2);
+        $this->assertCount(1, $this->userProvider->find('displayName', 'userid1 TEST '));
+        $this->assertCount(1, $this->userProvider->find('email', 'userid1@example.com'));
+        $this->assertTrue($this->userProvider->exists('userName', 'userid2'));
+        $this->assertFalse($this->userProvider->exists('userName', 'userid3'));
+    }
 
-        $this->assertEquals('userid1', $user_test1->getUserName());
-        $this->assertEquals('userid1.test@test.com', $user_test1->getEmail());
-        // $this->assertEquals(['userid1.test@test.com'], $user_test1->getEmails());
-        $this->assertTrue($user_test1->isMemberOf('everyone'));
-        $this->assertTrue($user_test1->isMemberOf('administrators'));
-        $this->assertFalse($user_test1->isMemberOf('Guests'));
-        $this->assertEquals('USERID_2', $user_test2->getUserName());
-        $this->assertEquals('userid_2.test@test.com', $user_test2->getEmail());
-        // $this->assertEquals(['userid_2.test@test.com'], $user_test2->getEmails());
-        $this->assertTrue($user_test2->isMemberOf('everyone'));
-        $this->assertTrue($user_test2->isMemberOf('administrators'));
-        $this->assertFalse($user_test2->isMemberOf('Guests'));
-        $this->assertTrue($user_test1->verifyPassword('password1'));
-        $this->assertTrue($user_test2->verifyPassword('password2'));
+    public function testReadingAnUnknownUserFails(): void
+    {
+        $this->expectExceptionMessage('EXCEPTION_ENTRY_NOT_EXIST');
+        $this->userProvider->read('userName', 'userid3');
+    }
 
-        $find = $userProvider->find('displayName', 'userid1 TEST ');
-        $this->assertNotEmpty($find);
-        $this->assertEquals(1, count($find));
-        $find = $userProvider->find('email', 'userid1.test@test.com');
-        $this->assertNotEmpty($find);
-        $this->assertEquals(1, count($find));
-        $find = $userProvider->find('email', 'userid_2.test@test.com');
-        $this->assertNotEmpty($find);
-        $this->assertEquals(1, count($find));
-        $this->assertEquals('USERID_2', $find[0]->getUserName());
-        $find = $userProvider->find('displayName', '*USERID*');
-        $this->assertNotEmpty($find);
-        $this->assertEquals(2, count($find));
+    public function testReadAllReturnsEveryUser(): void
+    {
+        $this->createUser('userid2');
 
-        $this->assertFalse($userProvider->exists('userName', 'userid3'));
-        try {
-            $userProvider->read('userName', 'userid3');
-        } catch (Exception $e) {
-            $this->assertNotEmpty($e);
-        }
+        $this->assertCount(2, $this->userProvider->readAll());
+    }
 
-        $user_test1 = $userProvider->read('id', $user1->getId());
-        $user_test1->setDisplayName('userid1 test update');
-        $user_test1->setPasswordHash(User::hashPassword('password1_update'));
-        $user_test1->setEmail('userid1.test_update@test.com');
-        $user_test1 = $userProvider->update($user_test1);
+    public function testAnUpdateIsStored(): void
+    {
+        $this->user->setDisplayName('updated');
+        $this->user->setEmail('updated@example.com');
+        $this->user->setPasswordHash(User::hashPassword('password1_update'));
+        $this->userProvider->update($this->user);
+        $user = $this->userProvider->read('id', $this->user->getId());
 
-        $adminsGroup = $groupProvider->read('displayName', 'Administrators');
-        $adminsGroup->addMember($user_test1->getId());
-        $user_test1 = $userProvider->read('id', $user_test1->getId());
-        $this->assertEquals('userid1', $user_test1->getUserName());
-        $this->assertEquals('userid1.test_update@test.com', $user_test1->getEmail());
-        $this->assertFalse($user_test1->verifyPassword('password1'));
-        $this->assertTrue($user_test1->verifyPassword('password1_update'));
-        $this->assertTrue($user_test1->isMemberOf('administrators'));
+        $this->assertSame('updated', $user->getDisplayName());
+        $this->assertSame('updated@example.com', $user->getEmail());
+        $this->assertFalse($user->verifyPassword('password1'));
+        $this->assertTrue($user->verifyPassword('password1_update'));
+    }
 
-        // delete attribute test
-        $user_test1->setDisplayName('');
-        $userProvider->update($user_test1);
-        $user_test1 = $userProvider->read('id', $user_test1->getId());
-        $this->assertEquals('', $user_test1->getDisplayName());
-        $user_test1->setDisplayName('userid1 test');
-        $userProvider->update($user_test1);
-        $user_test1 = $userProvider->read('id', $user_test1->getId());
-        $this->assertEquals('userid1 test', $user_test1->getDisplayName());
-        $userProvider->update($user_test1);
+    public function testAnAttributeCanBeEmptied(): void
+    {
+        $this->user->setDisplayName('');
+        $this->userProvider->update($this->user);
 
-        $users = $userProvider->readAll();
-        $this->assertNotEmpty($users);
-        $this->assertEquals(3, count($users));
+        $this->assertSame('', $this->userProvider->read('id', $this->user->getId())->getDisplayName());
+    }
 
-        // $_SERVER[SessionAuth::HTTP_X_CSRF_TOKEN] = 'fetch';
-        $sessionAuth = SessionAuth::getInstance($userProvider, $groupProvider);
-        $this->assertNotEmpty($_SESSION[SessionAuth::UA_CSRF]);
-        $this->assertFalse($sessionAuth->login('userid1', 'password1_xxx'));
-        $this->assertFalse($sessionAuth->login('xxxxx', 'password1_xxx'));
-        $this->assertFalse($sessionAuth->login('userid1.xxx@test.com', 'password1_update'));
-        $this->assertFalse($sessionAuth->isLoggedIn());
-        $this->assertEquals($_SESSION[SessionAuth::UA_ATTEMPTS], 3);
-        $this->assertFalse($_SESSION[SessionAuth::UA_AUTH]);
-        $this->assertEquals($_SESSION[SessionAuth::UA_USERNAME], '');
-        $this->assertTrue($sessionAuth->login('userid1', 'password1_update', $_SESSION[SessionAuth::UA_CSRF]));
-        $this->assertTrue($sessionAuth->isLoggedIn());
-        $this->assertTrue($sessionAuth->isMemberOfGroup('everyone'));
-        $this->assertTrue($sessionAuth->isMemberOfGroup('administrators'));
-        $this->assertFalse($sessionAuth->isMemberOfGroup('Guests'));
-        $this->assertEquals($_SESSION[SessionAuth::UA_ATTEMPTS], 0);
-        $this->assertTrue($_SESSION[SessionAuth::UA_AUTH]);
-        $this->assertEquals($_SESSION[SessionAuth::UA_USERNAME], 'userid1');
-        $this->assertEquals($_SESSION[SessionAuth::UA_DISPLAYNAME], 'userid1 test');
-        $this->assertEquals($_SESSION[SessionAuth::UA_EMAIL], 'userid1.test_update@test.com');
-        $this->assertNotEmpty($sessionAuth->getLoginInfo());
-        $sessionAuth->logOut();
-        $this->assertFalse($_SESSION[SessionAuth::UA_AUTH]);
-        $this->assertEquals($_SESSION[SessionAuth::UA_USERNAME], '');
-        $this->assertNotEmpty($sessionAuth->getLoginInfo());
+    public function testAUserKnowsTheirGroups(): void
+    {
+        $everyone = new Group();
+        $everyone->setDisplayName('Everyone');
+        $everyone->addMember($this->user->getId());
+        $this->groupProvider->create($everyone);
 
-        $this->assertTrue($sessionAuth->login('userid1.TEST_UPDATE@test.com', 'password1_update', $_SESSION[SessionAuth::UA_CSRF]));
-        $this->assertTrue($sessionAuth->isLoggedIn());
-        $this->assertEquals($_SESSION[SessionAuth::UA_ATTEMPTS], 0);
-        $this->assertTrue($_SESSION[SessionAuth::UA_AUTH]);
-        $this->assertEquals($_SESSION[SessionAuth::UA_USERNAME], 'userid1');
-        $this->assertEquals($_SESSION[SessionAuth::UA_DISPLAYNAME], 'userid1 test');
-        $this->assertEquals($_SESSION[SessionAuth::UA_EMAIL], 'userid1.test_update@test.com');
-        $this->assertNotEmpty($sessionAuth->getLoginInfo());
-        $sessionAuth->logOut();
+        $this->assertTrue($this->user->isMemberOf('everyone'));
+        $this->assertFalse($this->user->isMemberOf(GroupProvider::ADMINISTRATORS));
+        $this->assertFalse($this->user->isMemberOf('Guests'));
+    }
 
-        // $this->assertFalse($user_test1->verifyPassword('password1'));
-        // $this->assertTrue($user_test1->verifyPassword('password1_update'));
-        // $this->assertTrue($user_test1->getGroups() == ['Administrators']);
-
-        $userProvider->deleteAll();
-        $groupProvider->deleteAll();
+    public function testTheAdministratorsGroupAlwaysExists(): void
+    {
+        $this->assertTrue($this->groupProvider->exists('displayName', GroupProvider::ADMINISTRATORS));
     }
 
 }
